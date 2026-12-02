@@ -1,0 +1,9 @@
+node_modules/
+dist/
+out.ehpk
+releases/
+.env
+.env.local
+.env.*.local
+.DS_Store
+*.log

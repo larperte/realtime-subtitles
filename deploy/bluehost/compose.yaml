@@ -1,0 +1,44 @@
+name: evenapp-beta
+services:
+  subtitles:
+    build: ./backend
+    image: evenapp/realtime-subtitles-beta:0.1.4
+    restart: unless-stopped
+    env_file:
+      - path: ./provider.env
+        format: raw
+    environment:
+      EVEN_SUBTITLE_CACHE_DIR: /data/translations
+    volumes:
+      - ./cache:/data/translations:Z
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 128
+    logging:
+      options:
+        max-size: 5m
+        max-file: "2"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    networks: [proxy]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: hostedapps_default
+      traefik.http.routers.evenapp-beta.rule: "Host(`xensgames.com`) && PathPrefix(`/evenapp-beta/`)"
+      traefik.http.routers.evenapp-beta.entrypoints: websecure
+      traefik.http.routers.evenapp-beta.tls: "true"
+      traefik.http.routers.evenapp-beta.priority: "150"
+      traefik.http.routers.evenapp-beta.middlewares: evenapp-beta-strip
+      traefik.http.middlewares.evenapp-beta-strip.stripprefix.prefixes: /evenapp-beta
+      traefik.http.routers.evenapp-beta.service: evenapp-beta
+      traefik.http.services.evenapp-beta.loadbalancer.server.port: "8787"
+networks:
+  proxy:
+    external: true
+    name: hostedapps_default

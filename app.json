@@ -1,0 +1,25 @@
+{
+  "package_id": "com.example.realtimesubtitles",
+  "edition": "202601",
+  "name": "Realtime Subtitles",
+  "version": "0.1.6",
+  "min_app_version": "2.2.5",
+  "min_sdk_version": "0.0.10",
+  "entrypoint": "index.html",
+  "permissions": [
+    { "name": "g2-microphone", "desc": "Capture a short dialogue sample when you tap to align subtitles." },
+    {
+      "name": "network",
+      "desc": "Reach the subtitle service, movie catalogue and subtitle downloads.",
+      "whitelist": [
+        "https://api.deepgram.com",
+        "https://api.opensubtitles.com",
+        "https://www.opensubtitles.com",
+        "https://v3-cinemeta.strem.io",
+        "https://opensubtitles-v3.strem.io",
+        "https://subs5.strem.io"
+      ]
+    }
+  ],
+  "supported_languages": ["zh", "en"]
+}
