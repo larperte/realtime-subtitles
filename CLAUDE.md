@@ -31,7 +31,7 @@
 | 字幕 | Stremio OpenSubtitles 插件、OpenSubtitles REST | 按 IMDb 编号、语言和版本找字幕 |
 | 校正时的语音识别 | Deepgram（默认 `nova-3`） | 只上传一段裁好的 WAV，一次请求；支持 en/ja/ko |
 | 对时 | 本地代码 `src/srt/match.ts` | 转写文字与原声字幕做模糊匹配，算出偏移 |
-| 整份翻译 | Gemini API（默认 `gemini-3.5-flash-lite`，可用 `GEMINI_MODEL` 改；2026-12-02 用户决定从 Claude 换过来） | `server/gemini.mjs`，每段约 100 条，最多 8 段同时翻译，按文件内容、模型和语言缓存。请求带 `at`（第几条）时逐段返回（每行一个 JSON），不带时整部一次返回（线上 0.1.6 用这种，不能去掉） |
+| 整份翻译 | Gemini API（默认 `gemini-3.5-flash-lite`，可用 `GEMINI_MODEL` 改；2026-12-02 用户决定从 Claude 换过来） | `server/gemini.mjs`，每段约 100 条，最多 8 段同时翻译，按文件内容、模型和语言缓存。请求带 `at`（第几条）时逐段返回（每行一个 JSON），不带时整部一次返回（0.1.6 用这种，还没更新的手机要靠它） |
 
 ## 密钥和访问码
 
@@ -83,8 +83,9 @@ npm exec --yes --package=@evenrealities/evenhub-cli@0.2.0 -- evenhub promote <�
 
 ## 当前状态（2026-12-02）
 
-- 线上 Beta：0.1.6。
-- 本地已完成、未发布：影片版本选择（院线版／加长版／导演剪辑版、手选字幕文件）；中文缺失或对不上时整份翻译（Gemini）；导入片源自带的英/日/韩 SRT/VTT；中文多试几份、自动平移对时、跳过半部文件；翻译原文优先官方或 CC；边看边逐段换成中文，跳转优先；导入字幕时继续显示旧字幕。
+- 线上 Beta：0.1.7（2026-12-02 发布，下载回来和本地文件逐字节一致）。
+- 后端：2026-12-02 已更新到提交 `4e0d32e`（Gemini、逐段返回），线上实测通过，0.1.6 的请求也能用。要换回旧版：VPS 上留有 `backend.before-20261203-035739` 和镜像标签 `before-20261203-035739`。
+- 0.1.7 新增：影片版本选择（院线版／加长版／导演剪辑版、手选字幕文件）；中文缺失或对不上时整份翻译（Gemini）；导入片源自带的英/日/韩 SRT/VTT；中文多试几份、自动平移对时、跳过半部文件；翻译原文优先官方或 CC；边看边逐段换成中文，跳转优先；导入字幕时继续显示旧字幕。
 - 还没在实体 G2 上验证：影院环境的收音效果、锁屏整场播放。
 
 ## Even Hub 开发资料
@@ -97,6 +98,7 @@ npm exec --yes --package=@evenrealities/evenhub-cli@0.2.0 -- evenhub promote <�
 - 字幕站的 CD1/CD2 文件只有半部影片（《谍影重重 1》中文播到 59 分钟就没了）。看文件名，再用 Cinemeta 的片长核对首尾两句（`coversFilm`）。
 - 字幕插件的 `id` 就是 REST 的 `legacy_subtitle_id`，可以对上听障、AI 翻译等标记。REST 的 `comments` 可能是 null。
 - 手机存整部字幕要一两秒，期间眼镜的蓝牙队列也在等，所以翻译不等保存做完就开始。
+- OpenSubtitles REST 会把带默认值的网址（比如 `page=1`）301 到规范网址，我们的后端不跟随重定向，会返回 502。第一页不要带 `page`。
 - 字幕站没有「官方」标记，只能看听障标记和上传说明（`src/movie/origin.ts`），不能当作证明。
 - 模拟器关麦成功后，`audioControl(false)` 也返回 `false`。应以音频帧停止为准（`isEvenSimulatorBridge`）。
 - 模拟器热更新后会保留旧的单行布局，新容器写不进去，需要 `rebuildPageContainer`。
