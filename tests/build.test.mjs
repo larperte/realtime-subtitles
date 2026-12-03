@@ -10,7 +10,7 @@ test('production assets resolve beside the entry point and exclude provider cred
   const root = fileURLToPath(new URL('../', import.meta.url))
   const dist = await mkdtemp(join(tmpdir(), 'even-build-'))
   t.after(() => rm(dist, { recursive: true, force: true }))
-  const keys = ['VITE_STT_API_KEY', 'VITE_LLM_API_KEY', 'VITE_SUB_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']
+  const keys = ['VITE_STT_API_KEY', 'VITE_LLM_API_KEY', 'VITE_SUB_API_KEY', 'GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']
   for (const key of keys) {
     const original = process.env[key]
     process.env[key] = 'private-build-sentinel-' + key

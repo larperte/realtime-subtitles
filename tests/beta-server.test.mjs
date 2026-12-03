@@ -155,7 +155,7 @@ test('subtitle requests limit the provider, title / release lookup and download 
     return Response.json({ data: [] })
   })
   const root = url + '/opensubtitles/api/v1'
-  for (const q of ['query=The+Truman+Show&type=movie', 'imdb_id=120382&languages=zh-cn,zh-tw&order_by=download_count&order_direction=desc',
+  for (const q of ['query=The+Truman+Show&type=movie', 'imdb_id=120382&languages=ze,zh-ca,zh-cn,zh-tw&order_by=download_count&order_direction=desc',
     'imdb_id=808151&languages=en&page=2']) {
     assert.equal((await fetch(root + '/subtitles?' + q, { headers })).status, 200)
   }
@@ -179,19 +179,14 @@ test('subtitle requests limit the provider, title / release lookup and download 
   assert.equal(requests.length, 4)
 })
 
-test('private translation delegates a timed track to the existing Claude service and reuses its cache', async t => {
+test('private translation delegates a timed track to Gemini and reuses its cache', async t => {
   let calls = 0
-  const url = await launch(t, { ANTHROPIC_API_KEY: 'fixture-claude-key' }, async (target, init) => {
+  const url = await launch(t, { GEMINI_API_KEY: 'fixture-gemini-key' }, async (target, init) => {
     calls++
-    assert.equal(new URL(target).origin, 'https://api.anthropic.com')
-    const sentHeaders = new Headers(init.headers)
-    assert.ok(sentHeaders.get('x-api-key') === 'fixture-claude-key' ||
-      sentHeaders.get('authorization') === 'Bearer fixture-claude-key')
-    return Response.json({
-      id: 'msg_beta', type: 'message', model: 'claude-haiku-5-5', role: 'assistant', stop_reason: 'end_turn',
-      usage: { input_tokens: 19, output_tokens: 8 },
-      content: [{ type: 'text', text: JSON.stringify({ translations: [{ id: 1, text: '试映字幕' }] }) }],
-    })
+    assert.equal(new URL(target).origin, 'https://generativelanguage.googleapis.com')
+    assert.equal(new Headers(init.headers).get('x-goog-api-key'), 'fixture-gemini-key')
+    return Response.json({ candidates: [{ finishReason: 'STOP',
+      content: { role: 'model', parts: [{ text: JSON.stringify({ translations: [{ id: 1, text: '试映字幕' }] }) }] } }] })
   })
   assert.deepEqual(await (await fetch(url + '/api/translate-track', { headers })).json(), { configured: true })
   const body = { title: 'Preview', cues: [{ start: 50, end: 2000, text: 'Test preview.' }] }
@@ -202,6 +197,43 @@ test('private translation delegates a timed track to the existing Claude service
   }
   assert.equal((await fetch(url + '/api/translate-track', postJson({ transcript: 'word' }))).status, 400)
   assert.equal(calls, 1)
+})
+
+test('a private viewer receives each translated piece, and leaving frees the place for other requests', async t => {
+  const held = []
+  const url = await launch(t, { GEMINI_API_KEY: 'fixture-gemini-key' }, (target, init) => new Promise(resolve => {
+    const { rows } = JSON.parse(JSON.parse(init.body).contents[0].parts[0].text)
+    held.push(() => resolve(Response.json({ candidates: [{ finishReason: 'STOP', content: { role: 'model',
+      parts: [{ text: JSON.stringify({ translations: rows.map(([id]) => ({ id, text: '字幕' + id })) }) }] } }] })))
+  }))
+  const cues = Array.from({ length: 60 }, (_, i) => ({ start: i * 2000, end: i * 2000 + 1500, text: 'Line ' + i }))
+  const body = { title: 'Watched film', cues, at: 30 }
+  const waiting = fetch(url + '/api/translate-track', postJson(body))
+  while (held.length < 2) await new Promise(r => setTimeout(r, 2))
+  held[0]()
+  const response = await waiting
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('access-control-allow-origin'), '*')
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
+  const reader = response.body.getReader()
+  const piece = JSON.parse(new TextDecoder().decode((await reader.read()).value))
+  assert.deepEqual(piece, { first: 30, texts: Array.from({ length: 20 }, (_, i) => '字幕' + (31 + i)) })
+  await reader.cancel()
+  // More viewers than places come and go while the film is being prepared.
+  for (let i = 0; i < 12; i++) {
+    const viewer = await fetch(url + '/api/translate-track', postJson({ ...body, at: 35 }))
+    assert.equal(viewer.status, 200)
+    await viewer.body.cancel()
+    await new Promise(r => setTimeout(r, 5))
+  }
+  while (held.length < 2) await new Promise(r => setTimeout(r, 2))
+  const last = await fetch(url + '/api/translate-track', postJson(body))
+  for (const release of held) release()
+  await new Promise(r => setTimeout(r, 20))
+  for (const release of held) release()
+  const lines = (await last.text()).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(lines.at(-1), { done: true })
+  assert.equal(lines.reduce((sum, line) => sum + (line.texts?.length ?? 0), 0), 60)
 })
 
 test('upstream failures cannot expose provider response bodies or credentials', async t => {

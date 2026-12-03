@@ -28,6 +28,12 @@ export function findActiveLine(lines: SubLine[], tMs: number): SubLine | null {
   return tMs < line.end ? line : null
 }
 
+/** Index of the line on screen at `tMs`, or else of the next one. */
+export function nextLineIndex(lines: SubLine[], tMs: number): number {
+  const index = lines.findIndex(line => line.end > tMs)
+  return index < 0 ? lines.length - 1 : index
+}
+
 /** Human-readable `mm:ss` / `h:mm:ss` for a millisecond value. */
 export function formatClock(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000))

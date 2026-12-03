@@ -1,11 +1,16 @@
 import type { EvenAppBridge } from '@evenrealities/even_hub_sdk'
 import { parseSubtitles, type SubLine } from '../srt/parse.ts'
 
-export interface PlaybackEnglishTrack {
+/** Captions the user took from their own copy of the film. */
+export interface PlaybackTrack {
+  language: PlaybackLanguage
   lines: SubLine[]
   releaseName: string
   fingerprint: string
 }
+
+export type PlaybackLanguage = 'en' | 'ja' | 'ko'
+const languages: string[] = ['en', 'ja', 'ko'] satisfies PlaybackLanguage[]
 
 const maxFileBytes = 4 * 1024 * 1024
 const maxCues = 12_000
@@ -28,9 +33,14 @@ function validCues(lines: SubLine[]): boolean {
       typeof line.text === 'string' && line.text.trim().length > 0 && line.text.length <= 5000)
 }
 
+/** Share of cues containing a script. Chinese never contains hiragana or hangul. */
+function share(lines: SubLine[], script: RegExp): number {
+  return lines.filter(line => script.test(line.text)).length / lines.length
+}
+
 function plausibleEnglish(lines: SubLine[]): boolean {
-  // The user selected an English file. Reject clear script/language mismatches,
-  // allowing short cues, foreign names and occasional lines in other languages.
+  // Reject clear script/language mismatches, allowing short cues, foreign names
+  // and occasional lines in other languages.
   const text = lines.map(line => line.text).join('\n').toLowerCase()
   const latin = text.replace(/[^\p{Script=Latin}]+/gu, '').length
   const letters = text.replace(/[^\p{Letter}]+/gu, '').length
@@ -40,16 +50,34 @@ function plausibleEnglish(lines: SubLine[]): boolean {
   return new Set(other).size < 3 || other.length < 3 * Math.max(1, english)
 }
 
+function detectLanguage(lines: SubLine[]): PlaybackLanguage | null {
+  const japanese = share(lines, /[\p{Script=Hiragana}\p{Script=Katakana}]/u)
+  const korean = share(lines, /\p{Script=Hangul}/u)
+  if (Math.max(japanese, korean) >= 0.3) return japanese > korean ? 'ja' : 'ko'
+  return share(lines, /\p{Script=Han}/u) < 0.3 && plausibleEnglish(lines) ? 'en' : null
+}
+
 function decodeSubtitle(bytes: ArrayBuffer): string {
   const header = new Uint8Array(bytes, 0, Math.min(2, bytes.byteLength))
   if (header[0] === 255 && header[1] === 254) return new TextDecoder('utf-16le').decode(bytes)
   if (header[0] === 254 && header[1] === 255) return new TextDecoder('utf-16be').decode(bytes)
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
-  catch { return new TextDecoder('windows-1252').decode(bytes) }
+  const decode = (encoding: string) => {
+    try { return new TextDecoder(encoding, { fatal: true }).decode(bytes) } catch { return null }
+  }
+  const utf8 = decode('utf-8')
+  if (utf8 !== null) return utf8
+  // Older Japanese and Korean files. The bytes of accented Latin letters can
+  // also be valid here, so require many cues in the expected script.
+  for (const [encoding, script] of [['shift_jis', /\p{Script=Hiragana}/u], ['euc-jp', /\p{Script=Hiragana}/u], ['euc-kr', /\p{Script=Hangul}/u]] as const) {
+    const text = decode(encoding)
+    const lines = text === null ? [] : parseSubtitles(text)
+    if (text !== null && lines.length && share(lines, script) >= 0.3) return text
+  }
+  return new TextDecoder('windows-1252').decode(bytes)
 }
 
-export async function readPlaybackEnglish(file: File): Promise<PlaybackEnglishTrack> {
-  if (!/\.(srt|vtt)$/i.test(file.name)) throw new Error('请选择英文 SRT 或 VTT 字幕文件。')
+export async function readPlaybackTrack(file: File): Promise<PlaybackTrack> {
+  if (!/\.(srt|vtt)$/i.test(file.name)) throw new Error('请选择 SRT 或 VTT 字幕文件。')
   if (file.size > maxFileBytes) throw new Error('字幕文件过大，请选择 4 MB 以内的 SRT 或 VTT 文件。')
   let text = decodeSubtitle(await file.arrayBuffer()).replace(/\r\n?/g, '\n')
   if (/^\s*WEBVTT/.test(text)) {
@@ -58,17 +86,18 @@ export async function readPlaybackEnglish(file: File): Promise<PlaybackEnglishTr
   const lines = parseSubtitles(text)
   const timings = text.match(/^(?:\s*\d[^\n]*?-->[^\n]*|[^\n]*?-->\s*\d[^\n]*)$/gm)?.length ?? 0
   if (lines.length !== timings || !validCues(lines)) throw new Error('无法完整读取字幕，请检查文件中的时间码和对白。')
-  if (!plausibleEnglish(lines)) throw new Error('这个文件不像英文字幕，请选择片源的英文字幕轨。')
-  return { lines, releaseName: file.name, fingerprint: fingerprint(lines) }
+  const language = detectLanguage(lines)
+  if (!language) throw new Error('只支持英语、日语或韩语字幕，请选择片源的原声字幕。')
+  return { language, lines, releaseName: file.name, fingerprint: fingerprint(lines) }
 }
 
 interface StoredTrack {
   revision: number
-  track: PlaybackEnglishTrack | null
+  track: PlaybackTrack | null
 }
 
 function storageKey(filmId: string, editionKey: string) {
-  return 'playback-english/' + encodeURIComponent(filmId) + '/' + encodeURIComponent(editionKey)
+  return 'playback-track/' + encodeURIComponent(filmId) + '/' + encodeURIComponent(editionKey)
 }
 
 function parseRecord(raw: string | null): StoredTrack | null {
@@ -89,16 +118,16 @@ async function latestRecord(bridge: EvenAppBridge, key: string): Promise<StoredT
 
 const writes = new Map<string, Promise<boolean>>()
 
-export async function loadPlaybackEnglish(bridge: EvenAppBridge, filmId: string, editionKey: string): Promise<PlaybackEnglishTrack | null> {
+export async function loadPlaybackTrack(bridge: EvenAppBridge, filmId: string, editionKey: string): Promise<PlaybackTrack | null> {
   const key = storageKey(filmId, editionKey)
   await writes.get(key)
   const track = (await latestRecord(bridge, key))?.track
-  if (!track || !validCues(track.lines) || typeof track.releaseName !== 'string' || !track.releaseName ||
+  if (!track || !validCues(track.lines) || !languages.includes(track.language) || typeof track.releaseName !== 'string' || !track.releaseName ||
       track.fingerprint !== fingerprint(track.lines)) return null
   return track
 }
 
-export function savePlaybackEnglish(bridge: EvenAppBridge, filmId: string, editionKey: string, track: PlaybackEnglishTrack | null): Promise<boolean> {
+export function savePlaybackTrack(bridge: EvenAppBridge, filmId: string, editionKey: string, track: PlaybackTrack | null): Promise<boolean> {
   const key = storageKey(filmId, editionKey)
   async function write() {
     // Keep a small, newer tombstone on clear. An unavailable store can still

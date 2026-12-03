@@ -1,10 +1,12 @@
 // Download the display and calibration tracks for the selected movie.
 import { serviceFetch } from '../service'
 import { parseSubtitles, type SubLine } from '../srt/parse'
+import { moveLines, playbackFit, similarTimeline } from '../srt/align'
 
 import { HAS_SUB_REST } from '../config'
-import { movieLabel, OS_BASE, type MovieChoice } from './catalog'
+import { filmLength, movieLabel, OS_BASE, type MovieChoice } from './catalog'
 import { editionLabels, releaseCut, type CutTag, type EditionSelection, type FilmEdition, type SubtitleFileOption } from './editions'
+import { namesOnePart, uploadOrigin, type SourceOrigin } from './origin'
 
 export interface ResolvedMovie {
   title: string
@@ -16,10 +18,17 @@ export interface ResolvedMovie {
   edition?: FilmEdition
   releaseName?: string
   cutChecked?: boolean
+  /** Where the original-language text came from when it is shown or translated. */
+  origin?: SourceOrigin
+  /** Only part of the film could be found. */
+  partial?: boolean
+  /** Running time from the film catalogue; 0 when unknown. */
+  filmMs?: number
 }
 
-/** English captions obtained from the user's copy of this movie and cut. */
-export interface PlaybackEnglishTrack {
+/** Captions obtained from the user's copy of this movie and cut. */
+interface PlaybackCaptions {
+  language?: string
   lines: SubLine[]
   releaseName?: string
 }
@@ -45,13 +54,23 @@ const hangul = /\p{Script=Hangul}/u
  */
 export function isValidChineseTrack(lines: SubLine[], minRatio = 0.2): boolean {
   if (lines.length === 0) return false
-  let chineseCues = 0
-  for (const line of lines) {
-    if (!(line.start >= 0 && line.end > line.start)) return false
-    const rows = line.text.split(/\n|\s+[|/]\s+/)
-    if (rows.some(row => han.test(row) && !kana.test(row) && !hangul.test(row))) chineseCues++
-  }
-  return chineseCues / lines.length >= minRatio
+  if (!lines.every(line => line.start >= 0 && line.end > line.start)) return false
+  return lines.filter(hasChineseRow).length / lines.length >= minRatio
+}
+
+function hasChineseRow({ text }: SubLine): boolean {
+  return text.split(/\n|\s+[|/]\s+/).some(row => han.test(row) && !kana.test(row) && !hangul.test(row))
+}
+
+/**
+ * Half a film (one disc of a two-disc upload, or Chinese that stops midway)
+ * starts or ends far from the film's own start or end. Full files measured
+ * here end after 78% of the running time or later; halves stop before 55%.
+ */
+export function coversFilm(lines: SubLine[], lang: string, filmMs = 0): boolean {
+  const spoken = /^zh/i.test(lang) ? lines.filter(hasChineseRow) : lines
+  if (!spoken.length) return false
+  return !filmMs || (spoken[0].start <= filmMs * 0.35 && spoken.at(-1)!.start >= filmMs * 0.7)
 }
 
 export function isValidSubtitleLanguage(lines: SubLine[], lang: string): boolean {
@@ -64,12 +83,13 @@ export function isValidSubtitleLanguage(lines: SubLine[], lang: string): boolean
 
 // The add-on uses ISO 639-2 codes, and OpenSubtitles REST uses regional codes.
 const addonLanguages: Record<string, string[]> = {
-  en: ['eng'], zh: ['zhs', 'zho', 'chi', 'zht', 'cht'], fr: ['fre', 'fra'],
+  en: ['eng'], zh: ['zhs', 'zho', 'chi', 'zht', 'cht', 'zhc', 'zhe'], fr: ['fre', 'fra'],
   es: ['spa'], de: ['ger', 'deu'], ja: ['jpn'], ko: ['kor'], it: ['ita'], pt: ['por', 'pob'],
 }
 function languageCodes(lang: string, addon: boolean): string[] {
   const code = lang.toLowerCase().replace(/_/g, '-')
-  if (!addon) return code === 'zh' ? ['zh-cn', 'zh-tw'] : [code]
+  // The service asks for parameters in alphabetical order.
+  if (!addon) return code === 'zh' ? ['ze', 'zh-ca', 'zh-cn', 'zh-tw'] : [code]
   if (/^zh-(tw|hk|hant)$/.test(code)) return ['zht', 'cht', 'chi', 'zho']
   return addonLanguages[code.split('-')[0]] ?? [code]
 }
@@ -82,8 +102,24 @@ interface Candidate {
   fps: number
   cut: CutTag
   download: string | number
+  /** Upload number shared by the add-on and REST listings. */
+  upload: string
+  /** See uploadOrigin. */
+  tier: number
+  machine: boolean
+  part: boolean
 }
-interface Track { candidate: Candidate; lines: SubLine[]; timingReference?: boolean }
+interface Track {
+  candidate: Candidate
+  lines: SubLine[]
+  timingReference?: boolean
+  partial?: boolean
+  /** How closely it follows the playback copy, when one is known. */
+  closeness?: number
+}
+/** Facts listed only by REST about an upload that the add-on also offers. */
+type UploadNotes = Pick<Candidate, 'tier' | 'machine' | 'part'>
+interface RestFiles { files: Candidate[]; notes: Map<string, UploadNotes> }
 interface AddonTrack {
   id?: string; lang: string; url: string; fpsMilli?: number
   movieReleaseName?: string; subtitleFileName?: string
@@ -107,19 +143,23 @@ function addonCandidates(tracks: AddonTrack[], lang: string, choice: MovieChoice
     const release = t.movieReleaseName || '', filename = t.subtitleFileName || ''
     if (onlyForeignParts(release, filename, choice.title)) return []
     return [{ id: 'addon:' + code + ':' + (t.id || t.url), language: code, release, filename,
-      fps: (Number(t.fpsMilli) || 0) / 1000, cut: releaseCut(release, filename, choice.title), download: t.url }]
+      fps: (Number(t.fpsMilli) || 0) / 1000, cut: releaseCut(release, filename, choice.title), download: t.url,
+      upload: t.id || '', ...uploadOrigin({ release, filename }), part: namesOnePart(release, filename) }]
   }))
 }
 
-async function searchRestFiles(choice: MovieChoice, lang: string, allPages = false, signal?: AbortSignal): Promise<Candidate[]> {
-  if (!HAS_SUB_REST) return []
+async function searchRestFiles(choice: MovieChoice, lang: string, allPages = false, signal?: AbortSignal): Promise<RestFiles> {
+  const notes: RestFiles['notes'] = new Map()
+  if (!HAS_SUB_REST) return { files: [], notes }
   const languages = languageCodes(lang, false)
   const params = new URLSearchParams({
     imdb_id: String(Number(choice.imdbId.slice(2))), languages: languages.join(','),
     order_by: 'download_count', order_direction: 'desc',
   })
   interface Row { attributes: {
-    language: string; fps?: number; release?: string; comments?: string; foreign_parts_only?: boolean
+    language?: string | null; fps?: number; release?: string | null; comments?: string | null; foreign_parts_only?: boolean
+    legacy_subtitle_id?: number | string | null; hearing_impaired?: boolean; from_trusted?: boolean | null
+    ai_translated?: boolean; machine_translated?: boolean
     feature_details?: { imdb_id?: number }; files?: { file_id: number; file_name?: string }[]
   } }
   const data: Row[] = []
@@ -142,12 +182,20 @@ async function searchRestFiles(choice: MovieChoice, lang: string, allPages = fal
     }
   }
   const seen = new Set<number>()
-  return data.flatMap(({ attributes: a }) => {
-    const file = a.files?.[0], language = a.language.toLowerCase()
+  const files = data.flatMap(({ attributes: a }): Candidate[] => {
+    const file = a.files?.[0], language = a.language?.toLowerCase() ?? ''
     if (!languages.includes(language) || Number(a.feature_details?.imdb_id) !== Number(choice.imdbId.slice(2)) ||
-        a.foreign_parts_only || a.files?.length !== 1 || !file?.file_id) return []
+        !file?.file_id) return []
     const release = a.release || '', filename = file.file_name || ''
-    if (seen.has(file.file_id) || onlyForeignParts(release, filename, choice.title, a.comments)) return []
+    const comments = a.comments ?? ''
+    const upload = String(a.legacy_subtitle_id ?? '')
+    const several = a.files!.length > 1
+    const foreignParts = Boolean(a.foreign_parts_only) || onlyForeignParts(release, filename, choice.title, comments)
+    const origin = { ...uploadOrigin({ release, filename, comments, hearingImpaired: a.hearing_impaired,
+      trusted: Boolean(a.from_trusted), aiTranslated: a.ai_translated, machineTranslated: a.machine_translated }),
+      part: several || foreignParts || namesOnePart(release, filename) }
+    if (upload) notes.set(upload, origin)
+    if (several || foreignParts || seen.has(file.file_id)) return []
     seen.add(file.file_id)
     let cut = releaseCut(release, filename, choice.title)
     // This particular English track for Angels & Demons is labeled “Not
@@ -156,8 +204,10 @@ async function searchRestFiles(choice: MovieChoice, lang: string, allPages = fal
     // infer a theatrical cut from negative wording for other uploads or films.
     if (cut === 'nonextended' && choice.imdbId === 'tt0808151' && file.file_id === 8336977 &&
         language === 'en' && /\bnot[ ._-]+extended\b/i.test(release)) cut = 'theatrical'
-    return [{ id: 'rest:' + file.file_id, language, release, filename, fps: Number(a.fps) || 0, cut, download: file.file_id }]
+    return [{ id: 'rest:' + file.file_id, language, release, filename, fps: Number(a.fps) || 0, cut, download: file.file_id,
+      upload, ...origin }]
   })
+  return { files, notes }
 }
 
 function namedCut(cut: CutTag): cut is Exclude<FilmEdition, 'auto'> {
@@ -187,37 +237,7 @@ function editionRank(file: Candidate, refs: Candidate[]): number {
   }))
 }
 
-// Independent translations need not share a cue count. Sample both files'
-// cue start times across the film before joining a manually chosen, unlabeled
-// file to another release. One opening line, matching FPS, or a similar last
-// time alone is insufficient evidence.
-function similarTimeline(a: SubLine[], b: SubLine[]): boolean {
-  if (Math.min(a.length, b.length) < 40 || Math.max(a.length, b.length) > 2 * Math.min(a.length, b.length)) return false
-  const extent = Math.max(a.at(-1)!.end, b.at(-1)!.end)
-  function coincidentTimes(from: SubLine[], to: SubLine[]) {
-    const totals = [0, 0, 0, 0], hits = [0, 0, 0, 0]
-    let j = 0
-    for (const { start } of from) {
-      const quarter = Math.min(3, Math.floor(4 * start / extent))
-      totals[quarter]++
-      while (j < to.length && to[j].start < start - 650) j++
-      if (j < to.length && to[j].start <= start + 650) hits[quarter]++
-    }
-    return totals.every((total, quarter) => total >= 10 && hits[quarter] / total >= 0.70)
-  }
-  return coincidentTimes(a, b) && coincidentTimes(b, a)
-}
-
-/** A caption track from the actual playback copy is a stronger reference than release labels. */
-export function matchesPlaybackTimeline(a: SubLine[], b: SubLine[]): boolean {
-  if (a.length >= 3 && a.length === b.length && a.every((line, i) => line.start === b[i].start && line.end === b[i].end)) return true
-  if (!a.length || !b.length) return false
-  const aEnd = a.at(-1)!.end, bEnd = b.at(-1)!.end
-  if (Math.abs(aEnd - bEnd) > Math.max(aEnd, bEnd) * 0.025) return false
-  return similarTimeline(a, b)
-}
-
-async function downloadTrack(file: Candidate, lang: string, signal?: AbortSignal): Promise<Track | null> {
+async function downloadTrack(file: Candidate, lang: string, filmMs: Promise<number>, signal?: AbortSignal): Promise<Track | null> {
   signal?.throwIfAborted()
   let url = file.download
   if (typeof url === 'number') {
@@ -232,43 +252,76 @@ async function downloadTrack(file: Candidate, lang: string, signal?: AbortSignal
   }
   try {
     const lines = await loadSubtitlesFromUrl(url, signal)
-    return isValidSubtitleLanguage(lines, lang) ? { candidate: file, lines } : null
+    if (!isValidSubtitleLanguage(lines, lang)) return null
+    return { candidate: file, lines, partial: file.part || !coversFilm(lines, lang, await filmMs) }
   } catch {
     signal?.throwIfAborted()
     return null
   }
 }
 
-function fitsTimeline(track: Track, reference: Track, manual: boolean) {
+/** The track on the reference's timeline, or null when the two do not belong together. */
+function fitTrack(track: Track, reference: Track, manual: boolean): Track | null {
   const end = track.lines.at(-1)!.end, otherEnd = reference.lines.at(-1)!.end
   if (Math.min(end, otherEnd) > 1_800_000) {
-    if (Math.abs(end - otherEnd) > Math.max(end, otherEnd) * 0.025) return false
+    if (Math.abs(end - otherEnd) > Math.max(end, otherEnd) * 0.025) return null
     const lengths = [track.lines.length, reference.lines.length]
-    if (Math.min(...lengths) < Math.max(...lengths) * 0.2) return false
+    if (Math.min(...lengths) < Math.max(...lengths) * 0.2) return null
   }
   const a = track.candidate.cut, b = reference.candidate.cut
-  if (a === 'conflict' || b === 'conflict' || (a !== 'unknown' && b !== 'unknown' && a !== b)) return false
-  if (track.timingReference || reference.timingReference) {
-    return matchesPlaybackTimeline(track.lines, reference.lines)
+  if (a === 'conflict' || b === 'conflict' || (a !== 'unknown' && b !== 'unknown' && a !== b)) return null
+  // Captions from the actual playback copy are a stronger reference than release labels.
+  if (reference.timingReference) {
+    const fit = playbackFit(track.lines, reference.lines)
+    return fit && { ...track, lines: moveLines(track.lines, fit.shift), closeness: fit.closeness }
   }
-  if (a === b && namedCut(a)) return true
-  if (manual || a !== b || a === 'other') return similarTimeline(track.lines, reference.lines)
-  return true
+  if (a === b && namedCut(a)) return track
+  if (manual || a !== b || a === 'other') return similarTimeline(track.lines, reference.lines) ? track : null
+  return track
 }
 
-async function bestTrack(files: Candidate[], lang: string, refs: Candidate[], reference?: Track, manual = false, signal?: AbortSignal): Promise<Track | null> {
+const bilingualCodes = ['ze', 'zhe']
+
+interface SearchLimits {
+  /** Files to download at the same time, in ranked order. */
+  together: number
+  /** Files to try for each language code the service lists. */
+  perCode: number
+  total: number
+}
+
+async function bestTrack(files: Candidate[], refs: Candidate[], download: (file: Candidate) => Promise<Track | null>,
+  limits: SearchLimits, reference?: Track, manual = false, signal?: AbortSignal): Promise<Track | null> {
+  // Between equally good matches, plain Chinese comes before bilingual files,
+  // people's work before machine translation, and whole films before one disc.
+  const burden = (file: Candidate) => Number(bilingualCodes.includes(file.language)) + 2 * Number(file.machine) + 4 * Number(file.part)
+  const tries = new Map<string, number>()
   const ranked = files.map(file => ({ file, rank: editionRank(file, refs) }))
-    .filter(({ rank }) => !reference || rank >= 0).sort((a, b) => b.rank - a.rank)
-  const attempts = new Map<string, number>()
-  for (const { file } of ranked) {
+    .filter(({ rank }) => !reference || rank >= 0)
+    .sort((a, b) => Number(a.file.part) - Number(b.file.part) || b.rank - a.rank || burden(a.file) - burden(b.file))
+    .filter(({ file }) => {
+      const n = tries.get(file.language) ?? 0
+      tries.set(file.language, n + 1)
+      return n < limits.perCode
+    }).slice(0, limits.total)
+  for (let i = 0; i < ranked.length; i += limits.together) {
     signal?.throwIfAborted()
-    const n = attempts.get(file.language) ?? 0
-    if (n >= 2) continue
-    attempts.set(file.language, n + 1)
-    const track = await downloadTrack(file, lang, signal)
-    if (track && (!reference || fitsTimeline(track, reference, manual))) return track
+    let failure: unknown
+    const tracks = await Promise.all(ranked.slice(i, i + limits.together).map(({ file }) => download(file).catch(error => {
+      signal?.throwIfAborted()
+      failure = error
+      return null
+    })))
+    const fitted = tracks.flatMap(track => (track && (reference ? fitTrack(track, reference, manual) : track)) ?? [])
+    if (fitted.length) return fitted.reduce((best, track) => (track.closeness ?? 0) > (best.closeness ?? 0) ? track : best)
+    if (failure) throw failure
   }
   return null
+}
+
+/** Letters and characters actually spoken, without sound descriptions and song marks. */
+function spokenAmount(lines: SubLine[]): number {
+  return lines.reduce((sum, { text }) => sum + text.replace(/\[[^\]]*\]|\([^)]*\)|♪[^♪]*♪?/g, '').replace(/[^\p{L}\p{N}]/gu, '').length, 0)
 }
 
 function fileOption(file: Candidate, lang: string, index: number): SubtitleFileOption {
@@ -276,7 +329,8 @@ function fileOption(file: Candidate, lang: string, index: number): SubtitleFileO
   const release = file.release && file.filename && !file.filename.toLowerCase().includes(file.release.toLowerCase()) ? ' · ' + file.release : ''
   const cut = namedCut(file.cut) ? editionLabels[file.cut] : '剪辑未确认'
   const fps = file.fps ? ` · ${file.fps} fps` : ''
-  return { id: file.id, language: lang, label: name + release + ' · ' + cut + fps }
+  const warning = (file.part ? ' · 可能只有一部分' : '') + (file.machine ? ' · AI 翻译' : '')
+  return { id: file.id, language: lang, label: name + release + ' · ' + cut + fps + warning }
 }
 
 /** Metadata only: opening the file picker does not consume a subtitle download. */
@@ -290,8 +344,9 @@ export async function listSubtitleFiles(choice: MovieChoice, sourceLang: string,
   if (!addon && rest.every(files => !files)) throw new Error('字幕源暂时不可用')
   const seen = new Set<string>()
   return langs.flatMap((lang, i) => {
-    const files = rest[i] ?? []
-    return [...addonCandidates(addon ?? [], lang, choice), ...files].flatMap((file, index) => {
+    const { files = [], notes } = rest[i] ?? {}
+    const listed = addonCandidates(addon ?? [], lang, choice).map(file => ({ ...file, ...notes?.get(file.upload) }))
+    return [...listed, ...files].flatMap((file, index) => {
       if (seen.has(file.id)) return []
       seen.add(file.id)
       return [fileOption(file, lang, index)]
@@ -299,27 +354,31 @@ export async function listSubtitleFiles(choice: MovieChoice, sourceLang: string,
   })
 }
 
-function playbackTrack(input: PlaybackEnglishTrack, choice: MovieChoice, selectedCut: FilmEdition | null): Track {
+const localCandidate: Candidate = { id: '', language: '', release: '', filename: '', fps: 0, cut: 'unknown', download: '',
+  upload: '', tier: 0, machine: false, part: false }
+
+function embeddedTrack(input: PlaybackCaptions, choice: MovieChoice, selectedCut: FilmEdition | null): Track {
+  const language = input.language ?? 'en'
   const release = input.releaseName ?? ''
   const cut = releaseCut(release, '', choice.title)
   if (cut === 'conflict' || (selectedCut && namedCut(cut) && cut !== selectedCut) ||
       (cut === 'nonextended' && selectedCut === 'extended')) {
-    throw new NoSubtitleTracksError('原片英文字幕与所选剪辑不一致')
+    throw new NoSubtitleTracksError('片源字幕与所选剪辑不一致')
   }
-  if (!isValidSubtitleLanguage(input.lines, 'en') ||
+  if (!isValidSubtitleLanguage(input.lines, language) ||
       !input.lines.every((line, i) => Number.isFinite(line.start) && Number.isFinite(line.end) &&
         line.start >= 0 && line.end > line.start && (!i || line.start >= input.lines[i - 1].start))) {
-    throw new NoSubtitleTracksError('原片英文字幕缺少有效的英文对白或时间码')
+    throw new NoSubtitleTracksError('片源字幕缺少有效的对白或时间码')
   }
-  return { lines: input.lines, timingReference: true, candidate: { id: 'playback:en', language: 'en', release, filename: '',
-    fps: 0, cut: selectedCut && selectedCut !== 'auto' ? selectedCut : cut, download: '' } }
+  return { lines: input.lines, timingReference: true, candidate: { ...localCandidate, id: 'playback:' + language, language, release,
+    cut: selectedCut && selectedCut !== 'auto' ? selectedCut : cut } }
 }
 
 function cachedTrack(movie: ResolvedMovie, lang: string, choice: MovieChoice): Track {
   const release = movie.releaseName ?? ''
   const cut = movie.edition && movie.edition !== 'auto' ? movie.edition : releaseCut(release, '', choice.title)
-  return { lines: movie.displayLines, timingReference: movie.displayKind === 'source', candidate: {
-    id: 'cache:' + lang, language: lang, release, filename: '', fps: 0, cut, download: '' } }
+  return { lines: movie.displayLines, timingReference: movie.displayKind === 'source',
+    candidate: { ...localCandidate, id: 'cache:' + lang, language: lang, release, cut } }
 }
 
 // A local file is ready to play. Bound the total time spent on optional
@@ -331,7 +390,7 @@ async function withPlaybackDeadline(signal: AbortSignal | undefined, run: (signa
   const stopped = new Promise<void>(resolve => {
     controller.signal.addEventListener('abort', () => resolve(), { once: true })
   })
-  const timer = setTimeout(cancel, 5000)
+  const timer = setTimeout(cancel, 15_000)
   signal?.addEventListener('abort', cancel, { once: true })
   try {
     await Promise.race([stopped, run(controller.signal)])
@@ -344,57 +403,74 @@ async function withPlaybackDeadline(signal: AbortSignal | undefined, run: (signa
 
 export async function resolveChoice(choice: MovieChoice, sourceLang: string, targetLang: string,
   cachedOriginal?: ResolvedMovie, selection: EditionSelection = 'auto', signal?: AbortSignal,
-  playbackEnglish?: PlaybackEnglishTrack): Promise<ResolvedMovie> {
+  playback?: PlaybackCaptions): Promise<ResolvedMovie> {
   const selectedCut = typeof selection === 'string' && selection !== 'auto' ? selection : null
-  const embedded = playbackEnglish ? playbackTrack(playbackEnglish, choice, selectedCut) : null
+  const embedded = playback ? embeddedTrack(playback, choice, selectedCut) : null
   const cachedLang = cachedOriginal?.displayLanguage ?? sourceLang
   const cachedSource = !embedded && typeof selection === 'string' && cachedOriginal?.displayKind === 'source' &&
     (selection === 'auto' || cachedOriginal.edition === selection) && (cachedLang === sourceLang || cachedLang === 'en') &&
     isValidSubtitleLanguage(cachedOriginal.displayLines, cachedLang) ? cachedOriginal : null
   const original = embedded ?? (cachedSource && cachedTrack(cachedSource, cachedLang, choice))
   let display: Track | null = null
-  if (embedded && typeof selection === 'string' && cachedOriginal?.displayKind === 'downloaded' &&
+  if (embedded && typeof selection === 'string' && cachedOriginal?.displayKind === 'downloaded' && !cachedOriginal.partial &&
       isValidSubtitleLanguage(cachedOriginal.displayLines, targetLang)) {
     signal?.throwIfAborted()
     const cached = cachedTrack(cachedOriginal, targetLang, choice)
-    if (fitsTimeline(cached, embedded, true)) {
-      display = cached
-      const matchLines = sourceLang === 'en' ? embedded.lines : sourceLang === targetLang ? cached.lines : cachedOriginal.matchLines
-      if (isValidSubtitleLanguage(matchLines, sourceLang) && matchesPlaybackTimeline(matchLines, embedded.lines)) {
-        return { ...cachedOriginal, edition: selectedCut ?? cachedOriginal.edition, matchLines,
+    display = fitTrack(cached, embedded, true)
+    if (display) {
+      const matchLines = sourceLang === embedded.candidate.language ? embedded.lines :
+        sourceLang === targetLang ? display.lines : cachedOriginal.matchLines
+      if (isValidSubtitleLanguage(matchLines, sourceLang) && playbackFit(matchLines, embedded.lines)?.shift === 0) {
+        return { ...cachedOriginal, edition: selectedCut ?? cachedOriginal.edition, matchLines, displayLines: display.lines,
           paired: true, cutChecked: true, displayLanguage: targetLang }
       }
     }
   }
-  const originalLanguage = embedded ? 'en' : cachedLang
+  const originalLanguage = embedded?.candidate.language ?? cachedLang
   let source = originalLanguage === sourceLang ? original : null
   if (!source && original && cachedSource && isValidSubtitleLanguage(cachedSource.matchLines, sourceLang) &&
-      matchesPlaybackTimeline(cachedSource.matchLines, original.lines)) {
+      playbackFit(cachedSource.matchLines, original.lines)?.shift === 0) {
     source = { ...original, lines: cachedSource.matchLines }
   }
   let english = originalLanguage === 'en' ? original : null
+  // Shown only when no complete file exists in any language.
+  let partialDisplay: Track | null = null
+  let partialSource: Track | null = null
+  let filmMs = 0
 
   async function searchProviders(signal?: AbortSignal) {
+    const length = filmLength(choice, signal).then(ms => filmMs = ms)
     const addon = await addonManifest(choice, signal).catch(error => {
       signal?.throwIfAborted()
       if (!HAS_SUB_REST && !embedded && !cachedOriginal) throw error
       return []
     })
-    const rest = new Map<string, Promise<Candidate[]>>()
+    const rest = new Map<string, Promise<RestFiles>>()
+    const downloads = new Map<string, Promise<Track | null>>()
     const addons = (lang: string) => addonCandidates(addon, lang, choice)
     const eligible = (files: Candidate[], cut: CutTag | null) => files.filter(file => file.cut !== 'conflict' && (!cut || file.cut === cut))
 
-    function restFiles(lang: string, allPages = false) {
+    function restSearch(lang: string, allPages = false) {
       const key = lang + (allPages ? ':all' : '')
       let list = rest.get(key)
       if (!list) {
         list = searchRestFiles(choice, lang, allPages, signal).catch(() => {
           signal?.throwIfAborted()
-          return []
+          return { files: [], notes: new Map() }
         })
         rest.set(key, list)
       }
       return list
+    }
+    const restFiles = async (lang: string, allPages = false) => (await restSearch(lang, allPages)).files
+
+    function download(file: Candidate, lang: string) {
+      let track = downloads.get(file.id)
+      if (!track) {
+        track = downloadTrack(file, lang, length, signal)
+        downloads.set(file.id, track)
+      }
+      return track
     }
 
     // Ordinary playback checks the add-on and the first ranked REST page. Only
@@ -404,28 +480,67 @@ export async function resolveChoice(choice: MovieChoice, sourceLang: string, tar
       // before an optional REST search or lookup of microphone calibration cues.
       const candidates = (files: Candidate[]) => cut && reference && reference === original ?
         [...eligible(files, cut), ...eligible(files, 'unknown')] : eligible(files, cut)
-      const fromAddon = await bestTrack(candidates(addons(lang)), lang, refs, reference, strict, signal)
+      const whole = async (file: Candidate) => {
+        const track = await download(file, lang)
+        if (track?.partial && !reference && lang === targetLang) partialDisplay ??= track
+        return track?.partial ? null : track
+      }
+      const chinese = lang === targetLang
+      // Add-on downloads are free. REST downloads count against a daily allowance.
+      const timed = Boolean(reference?.timingReference)
+      const addonLimits = { together: timed ? 4 : 1, perCode: chinese ? 8 : 3, total: chinese ? 24 : 6 }
+      const restLimits = { together: timed ? 2 : 1, perCode: chinese ? 4 : 2, total: chinese ? 8 : 3 }
+      const fromAddon = await bestTrack(candidates(addons(lang)), refs, whole, addonLimits, reference, strict, signal)
       if (fromAddon) return fromAddon
       signal?.throwIfAborted()
       const files = candidates(await restFiles(lang))
-      if (files.length > 1 && !refs.length && lang === targetLang && sourceLang !== targetLang) {
+      if (files.length > 1 && !refs.length && chinese && sourceLang !== targetLang) {
         refs = eligible(await restFiles(sourceLang), cut)
       }
-      return bestTrack(files, lang, refs, reference, strict, signal).catch(() => {
+      return bestTrack(files, refs, whole, restLimits, reference, strict, signal).catch(() => {
         signal?.throwIfAborted()
         return null
       })
+    }
+
+    // The text to translate: official or CC uploads first, then trusted ones,
+    // then the rest. Machine translations are never translated again.
+    async function findOriginal(lang: string): Promise<Track | null> {
+      const { files, notes } = await restSearch(lang)
+      const listed = addons(lang).map(file => ({ ...file, ...notes.get(file.upload) }))
+      const uploads = new Set(listed.map(file => file.upload))
+      const ranked = eligible([...listed, ...files.filter(file => !file.upload || !uploads.has(file.upload))], selectedCut)
+        .filter(file => !file.machine).sort((a, b) => Number(a.part) - Number(b.part) || b.tier - a.tier)
+      // An exhausted REST allowance must not hide the add-on files.
+      const load = (file: Candidate) => download(file, lang).catch(() => {
+        signal?.throwIfAborted()
+        return null
+      })
+      const free = ranked.filter(file => typeof file.download === 'string')
+      const amounts = await Promise.all(free.slice(0, 3).map(async file => spokenAmount((await load(file))?.lines ?? [])))
+      const enough = Math.max(0, ...amounts) / 2
+      const allowed = new Set([...free.slice(0, 5), ...ranked.filter(file => typeof file.download === 'number').slice(0, 3)])
+      for (const file of ranked) {
+        if (!allowed.has(file)) continue
+        signal?.throwIfAborted()
+        const track = await load(file)
+        if (!track) continue
+        if (!track.partial && spokenAmount(track.lines) >= enough) return track
+        partialSource ??= track
+      }
+      return null
     }
 
     if (typeof selection !== 'string') {
       if (![targetLang, sourceLang, 'en'].includes(selection.language)) throw new NoSubtitleTracksError()
       const findSelected = (files: Candidate[]) => files.find(file => file.id === selection.id)
       const exact = findSelected(addons(selection.language)) ?? findSelected(await restFiles(selection.language, true))
-      const pinned = exact && await downloadTrack(exact, selection.language, signal)
+      let pinned = exact && await download(exact, selection.language)
       if (!pinned) throw new NoSubtitleTracksError('所选字幕文件已不可用')
-      if (embedded && !fitsTimeline(pinned, embedded, true)) throw new NoSubtitleTracksError('所选字幕与原片英文字幕时间轴不一致')
+      if (embedded) pinned = fitTrack(pinned, embedded, true)
+      if (!pinned) throw new NoSubtitleTracksError('所选字幕与片源字幕时间轴不一致')
       if (selection.language === targetLang) display = pinned
-      if (selection.language === sourceLang) source = sourceLang === 'en' && embedded ? embedded : pinned
+      if (selection.language === sourceLang) source = embedded && sourceLang === originalLanguage ? embedded : pinned
       if (selection.language === 'en') english ??= pinned
       const anchor = embedded ?? pinned
       if (!display) display = await findTrack(targetLang, [anchor.candidate], anchor, true)
@@ -438,10 +553,10 @@ export async function resolveChoice(choice: MovieChoice, sourceLang: string, tar
       if (!display && cachedSource) return
       const anchor = original ?? display
       if (sourceLang !== targetLang && !source) {
-        source = await findTrack(sourceLang, anchor ? [anchor.candidate] : [], anchor ?? undefined, Boolean(original))
+        source = anchor ? await findTrack(sourceLang, [anchor.candidate], anchor, Boolean(original)) : await findOriginal(sourceLang)
       }
-      if (!display && !source && !english && sourceLang !== 'en' && targetLang !== 'en') {
-        english = await findTrack('en', [])
+      if (!display && !source && !english && !embedded && sourceLang !== 'en' && targetLang !== 'en') {
+        english = await findOriginal('en')
       }
       if (selectedCut && !original) {
         // An identified cut can anchor an unlabeled file only when the timings
@@ -460,11 +575,18 @@ export async function resolveChoice(choice: MovieChoice, sourceLang: string, tar
   if (original && typeof selection === 'string') await withPlaybackDeadline(signal, searchProviders)
   else await searchProviders(signal)
   if (sourceLang === targetLang) source = display
-  const chosen = display ?? english ?? source
+  const whole = display ?? embedded ?? english ?? source
+  const chosen = whole ?? partialDisplay ?? partialSource as Track | null
   if (!chosen) throw new NoSubtitleTracksError('没有找到可用的原声或目标语言字幕文件')
+  const downloaded = chosen === display || chosen === partialDisplay
+  const originalText: SourceOrigin = chosen === embedded ? 'playback' :
+    chosen === original ? cachedSource?.origin ?? 'unconfirmed' : chosen.candidate.tier === 2 ? 'official' : 'unconfirmed'
   return { title: movieLabel(choice), paired: Boolean(source), cutChecked: true,
     edition: selectedCut ?? (namedCut(chosen.candidate.cut) ? chosen.candidate.cut : source && namedCut(source.candidate.cut) ? source.candidate.cut : undefined),
     releaseName: chosen.candidate.release || chosen.candidate.filename || undefined,
-    displayKind: display ? 'downloaded' : 'source', displayLanguage: display ? targetLang : english ? 'en' : sourceLang,
+    displayKind: downloaded ? 'downloaded' : 'source',
+    displayLanguage: downloaded ? targetLang : chosen === embedded ? originalLanguage :
+      chosen === english || !isValidSubtitleLanguage(chosen.lines, sourceLang) ? 'en' : sourceLang,
+    ...(!downloaded && { origin: originalText }), ...(chosen.partial && { partial: true }), ...(filmMs && { filmMs }),
     matchLines: source?.lines ?? [], displayLines: chosen.lines }
 }

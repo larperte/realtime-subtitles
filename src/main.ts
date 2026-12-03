@@ -10,14 +10,14 @@ import { captureDialogue } from './asr/capture'
 import { mountBetaAccess } from './betaAccess'
 import { hasServiceAccess } from './service'
 import { SpeechHttpError, transcribePcm } from './asr/stt'
-import { translateTrack, translationConfigured } from './translate/llm'
+import { translateTrack, translationConfigured, type TrackTranslation } from './translate/llm'
 import { subtitleRows, wrapSubtitleRows } from './subtitles'
 import {
   mountUi, setStatus, setSubtitle, setMode, registerCorrectAction, registerMoviePickHandler,
   enableCorrection, registerBilingualAction, registerPlaybackActions, setPlaybackControls,
   setBilingualButton, setCalibrationDetail, setMicLevel, registerDialogueLanguage, dialogueLanguageLabel, type Status,
   registerEditionActions, setSubtitleFiles, setEditionDetail, clearSubtitleHistory,
-  registerPlaybackEnglishActions, setPlaybackEnglishDetail,
+  registerPlaybackFileActions, setPlaybackFileDetail,
 } from './ui'
 import {
   BETA_ACCESS, HAS_STT,
@@ -27,12 +27,14 @@ import {
   DRIFT_WINDOW_MS,
 } from './config'
 import { parseTimecode, PlaybackClock } from './clock'
-import { findActiveLine, formatClock } from './srt/timeline'
+import { findActiveLine, formatClock, nextLineIndex } from './srt/timeline'
+import type { SubLine } from './srt/parse'
 import { findCalibrationPosition } from './srt/match'
-import { resolveChoice, listSubtitleFiles, isValidChineseTrack, NoSubtitleTracksError, type ResolvedMovie } from './movie/subtitles'
+import { resolveChoice, listSubtitleFiles, coversFilm, isValidChineseTrack, NoSubtitleTracksError, type ResolvedMovie } from './movie/subtitles'
 import { editionLabels, type FilmEdition, type SubtitleFileOption } from './movie/editions'
+import { originLabels } from './movie/origin'
 import { cacheKey, saveSubtitles, loadSubtitles } from './cache'
-import { readPlaybackEnglish, loadPlaybackEnglish, savePlaybackEnglish, type PlaybackEnglishTrack } from './movie/playbackEnglish'
+import { readPlaybackTrack, loadPlaybackTrack, savePlaybackTrack, type PlaybackTrack } from './movie/playbackTrack'
 import type { MovieChoice } from './movie/catalog'
 
 let dialogueLanguage = SUB_SOURCE
@@ -144,11 +146,11 @@ let selectedChoice: MovieChoice | null = null
 let editionMode: FilmEdition | 'manual' = 'auto'
 let subtitleFiles: SubtitleFileOption[] = []
 let selectedFile: SubtitleFileOption | undefined
-let stagedEnglishFile: { file: File; filmId?: string } | undefined
+let stagedPlaybackFile: { file: File; filmId?: string } | undefined
 let activeCacheKey = ''
 let attachedTranslationKey = ''
-type EnglishAttachment = { track: PlaybackEnglishTrack | null; message?: string }
-const englishEdits = new Map<string, Promise<EnglishAttachment>>()
+type PlaybackAttachment = { track: PlaybackTrack | null; message?: string }
+const playbackEdits = new Map<string, Promise<PlaybackAttachment>>()
 let lookupVersion = 0
 let subtitleRequest: AbortController | undefined
 let cleanedUp = false
@@ -159,6 +161,11 @@ let timelinePoll: number | null = null
 let lastTimelineText: string | null = null
 let bilingualPreferred = false
 let translationRequest: AbortController | null = null
+let translation: TrackTranslation | null = null
+// Chinese for single lines of the current film while its translation is not
+// complete. The other lines stay in the original language.
+const translatedLines = new Map<string, string>()
+let partlyTranslated = false
 let correction: AbortController | null = null
 const MOVIE_END_MARGIN_MS = 30_000
 const PHONE_FEEDBACK_MS = 2000
@@ -200,9 +207,28 @@ function refreshCorrectionButton() {
   enableCorrection(displayReady && !cleanedUp && HAS_STT && hasServiceAccess() && Boolean(movie?.matchLines.length) && !correction)
 }
 
+function lineKey(line: SubLine) {
+  return line.start + '\n' + line.text
+}
+
+function translationOf(line: SubLine) {
+  return translatedLines.get(lineKey(line))
+}
+
+function refreshMode() {
+  partlyTranslated = movie?.displayKind === 'source' && movie.displayLines.some(line => translationOf(line))
+  if (!movie) return
+  setMode(movie.displayKind !== 'source' ? 'timeline' : translation ? 'translating' : partlyTranslated ? 'partial' : 'sourcefile')
+}
+
+// Translate the lines on screen first.
+function focusTranslation() {
+  if (movie && translation) translation.focus(nextLineIndex(movie.displayLines, clock.elapsed()))
+}
+
 function hasBilingualTracks() {
   const distinctLanguages = dialogueLanguage.toLowerCase().split(/[-_]/)[0] !== SUB_TARGET.toLowerCase().split(/[-_]/)[0]
-  return Boolean(movie?.matchLines.length && movie.displayKind !== 'source' && distinctLanguages)
+  return Boolean(movie?.matchLines.length && (movie.displayKind !== 'source' || partlyTranslated) && distinctLanguages)
 }
 
 function refreshBilingualButton() {
@@ -230,10 +256,11 @@ function stopPolling() {
 
 function tickTimeline(refreshPaused = false) {
   if (!movie || !clock.isRunning || (clock.isPaused && !refreshPaused)) return
-  const lines = movie.displayLines
   const elapsed = clock.elapsed()
-  const displayText = findActiveLine(lines, elapsed)?.text ?? ''
-  const hasOriginal = hasBilingualTracks()
+  const line = findActiveLine(movie.displayLines, elapsed)
+  const translated = line && movie.displayKind === 'source' ? translationOf(line) : undefined
+  const displayText = translated ?? line?.text ?? ''
+  const hasOriginal = hasBilingualTracks() && (movie.displayKind !== 'source' || Boolean(translated))
   const bilingual = bilingualPreferred && hasOriginal
   const original = hasOriginal && (bilingual || displayText.includes('\n')) ?
     findActiveLine(movie.matchLines, elapsed)?.text ?? '' : ''
@@ -257,50 +284,65 @@ function selectionKey() {
   return selectedFile && editionMode === 'manual' ? 'file:' + selectedFile.id : editionMode
 }
 
-function changeEnglishFile(filmId: string, edition: string, file: File | null) {
+function changePlaybackFile(filmId: string, edition: string, file: File | null) {
   const key = JSON.stringify([filmId, edition])
-  const write = Promise.resolve(englishEdits.get(key)).then(async previous => {
-    let track: PlaybackEnglishTrack | null
+  const write = Promise.resolve(playbackEdits.get(key)).then(async previous => {
+    let track: PlaybackTrack | null
     try {
-      track = file ? await readPlaybackEnglish(file) : null
+      track = file ? await readPlaybackTrack(file) : null
     } catch (error) {
-      return { track: previous ? previous.track : await loadPlaybackEnglish(bridge, filmId, edition),
-        message: error instanceof Error ? error.message : '无法读取英文字幕文件' }
+      return { track: previous ? previous.track : await loadPlaybackTrack(bridge, filmId, edition),
+        message: error instanceof Error ? error.message : '无法读取字幕文件' }
     }
-    const saved = await savePlaybackEnglish(bridge, filmId, edition, track)
+    const saved = await savePlaybackTrack(bridge, filmId, edition, track)
     return { track, message: saved ? undefined : '本次选择仅在当前会话生效' }
   })
-  englishEdits.set(key, write)
+  playbackEdits.set(key, write)
   void write.then(result => {
-    if (!result.message && englishEdits.get(key) === write) englishEdits.delete(key)
+    if (!result.message && playbackEdits.get(key) === write) playbackEdits.delete(key)
   })
 }
 
-async function chooseMovie(choice: MovieChoice, keepPosition = false, keepDisplay = false) {
+// Chinese that can stay on the glasses while an original track in another
+// language is looked up.
+function withoutOriginal(track: ResolvedMovie | null): ResolvedMovie | null {
+  return track && track.displayKind !== 'source' ? { ...track, matchLines: [], paired: false } : null
+}
+
+/**
+ * Find and play the subtitles of a film. `shown` stays on the glasses until
+ * they are ready, when the film is already playing.
+ */
+async function chooseMovie(choice: MovieChoice, keepPosition = false, shown: ResolvedMovie | null = null) {
   if (cleanedUp) return
   if (choice.imdbId !== selectedChoice?.imdbId) {
-    if (stagedEnglishFile?.filmId && stagedEnglishFile.filmId !== choice.imdbId) stagedEnglishFile = undefined
+    if (stagedPlaybackFile?.filmId && stagedPlaybackFile.filmId !== choice.imdbId) stagedPlaybackFile = undefined
     selectedFile = undefined
     subtitleFiles = []
   }
   const keepClock = keepPosition && selectedChoice?.imdbId === choice.imdbId && clock.isRunning
-  const previousDisplay = keepClock && keepDisplay && movie && movie.displayKind !== 'source'
-    ? { ...movie, matchLines: [], paired: false } : null
+  const previousDisplay = keepClock ? shown : null
+  // An unchanged track can go on being translated while another one is prepared.
+  const unchanged = previousDisplay !== null && previousDisplay === movie
   const sourceLang = dialogueLanguage
   const edition = editionMode === 'manual' ? selectedFile : editionMode
-  activeCacheKey = ''
-  attachedTranslationKey = ''
+  if (choice.imdbId !== selectedChoice?.imdbId) translatedLines.clear()
   selectedChoice = choice
   setCalibrationDetail('')
-  setEditionDetail('')
-  setPlaybackEnglishDetail(stagedEnglishFile?.file.name ?? '', Boolean(stagedEnglishFile))
+  if (unchanged) setPlaybackFileDetail('正在准备字幕…', false)
+  else {
+    activeCacheKey = ''
+    attachedTranslationKey = ''
+    setEditionDetail('')
+    setPlaybackFileDetail(stagedPlaybackFile?.file.name ?? '', Boolean(stagedPlaybackFile))
+  }
   const version = ++lookupVersion
   subtitleRequest?.abort()
   subtitleRequest = new AbortController()
   const { signal } = subtitleRequest
   cancelCorrection()
   clearPhoneNotice()
-  cancelTranslation()
+  if (!unchanged) cancelTranslation()
   if (!keepClock) {
     clock.stop()
     stopPolling()
@@ -310,11 +352,11 @@ async function chooseMovie(choice: MovieChoice, keepPosition = false, keepDispla
   movie = previousDisplay
   void showCalibrationNotice(null)
   refreshPlaybackControls()
-  lastTimelineText = null
+  if (!unchanged) lastTimelineText = null
   refreshBilingualButton()
   refreshCorrectionButton()
   if (previousDisplay) {
-    setMode('timeline')
+    refreshMode()
     tickTimeline(true)
   } else {
     setMode('loading')
@@ -340,59 +382,91 @@ async function chooseMovie(choice: MovieChoice, keepPosition = false, keepDispla
   }
   try {
     const editionKey = selectionKey()
-    if (stagedEnglishFile) {
-      changeEnglishFile(choice.imdbId, editionKey, stagedEnglishFile.file)
-      stagedEnglishFile = undefined
+    if (stagedPlaybackFile) {
+      changePlaybackFile(choice.imdbId, editionKey, stagedPlaybackFile.file)
+      stagedPlaybackFile = undefined
     }
-    const edit = englishEdits.get(JSON.stringify([choice.imdbId, editionKey]))
-    const { track, message }: EnglishAttachment = edit ? await edit :
-      { track: await loadPlaybackEnglish(bridge, choice.imdbId, editionKey) }
+    const edit = playbackEdits.get(JSON.stringify([choice.imdbId, editionKey]))
+    const { track, message }: PlaybackAttachment = edit ? await edit :
+      { track: await loadPlaybackTrack(bridge, choice.imdbId, editionKey) }
     if (version !== lookupVersion) return
-    setPlaybackEnglishDetail([track?.releaseName, message].filter(Boolean).join(' · '), Boolean(track))
+    const showFileDetail = (note = message) =>
+      setPlaybackFileDetail([track?.releaseName, note].filter(Boolean).join(' · '), Boolean(track))
     const baseKey = cacheKey(choice.imdbId, SUB_TARGET, sourceLang, editionKey)
     const key = baseKey + (track ? '/' + track.fingerprint : '')
-    activeCacheKey = key
-    attachedTranslationKey = track ? cacheKey(choice.imdbId, SUB_TARGET, undefined, editionKey) + '/english/' + track.fingerprint : ''
+    const translationKey = track ? cacheKey(choice.imdbId, SUB_TARGET, undefined, editionKey) + '/playback/' + track.fingerprint : ''
+    // A refused file changes nothing, so the subtitles already match the selection,
+    // unless a lookup for another dialogue language was still under way.
+    if (unchanged && message && key === activeCacheKey && movie?.matchLines.length) {
+      showFileDetail()
+      return
+    }
+    showFileDetail(unchanged ? message ?? '正在准备字幕…' : message)
+    if (!unchanged) {
+      activeCacheKey = key
+      attachedTranslationKey = translationKey
+    }
     const cached = await loadSubtitles(bridge, key, SUB_TARGET, sourceLang)
     if (version !== lookupVersion) return
     let active = cached
     if (!cached?.cutChecked || cached.displayKind === 'source' ||
-        (cached.displayKind === 'downloaded' && (!cached.paired || !cached.matchLines.length))) {
+        (cached.displayKind === 'downloaded' && (cached.partial || !cached.paired || !cached.matchLines.length))) {
       try {
         const existing = !cached && track ? await loadSubtitles(bridge, baseKey, SUB_TARGET, sourceLang) : null
         if (version !== lookupVersion) return
         const prior = cached ?? (existing?.displayKind === 'downloaded' ? existing : undefined)
         const resolved = await resolveChoice(choice, sourceLang, SUB_TARGET, prior, edition, signal, track ?? undefined)
-        active = cached?.displayKind === 'downloaded' && resolved.displayKind === 'source' ? cached : resolved
+        // Keep Chinese that is already here, unless it covers only part of the film.
+        active = cached?.displayKind === 'downloaded' && resolved.displayKind === 'source' && !cached.partial &&
+          coversFilm(cached.displayLines, SUB_TARGET, resolved.filmMs) ? cached : resolved
       } catch (error) {
-        active = cached ?? previousDisplay
+        active = cached ?? movie
         if (!active) throw error
       }
     }
     if (version !== lookupVersion || !active) return
+    const kept = active === movie
+    if (unchanged) {
+      if (kept) {
+        showFileDetail(message ?? '新字幕加载失败，仍显示原来的字幕')
+        return
+      }
+      showFileDetail()
+      cancelTranslation()
+      clearSubtitleHistory()
+      activeCacheKey = key
+      attachedTranslationKey = translationKey
+    }
     movie = active
     if (keepClock && clock.isPaused) void writeNotice()
     const cutLabel = active.edition && active.edition !== 'auto' ? editionLabels[active.edition] : '版本未标注'
     const lastCue = active.displayLines.at(-1)
     const release = active.releaseName || (typeof edition === 'object' ? edition.label : '')
-    setEditionDetail([cutLabel, release, lastCue && '末条字幕 ' + formatClock(lastCue.end)].filter(Boolean).join(' · '))
+    setEditionDetail([cutLabel, release, lastCue && '末条字幕 ' + formatClock(lastCue.end),
+      active.displayKind !== 'downloaded' && '翻译原文：' + originLabels[active.origin ?? 'unconfirmed'],
+      active.partial && '只找到部分字幕'].filter(Boolean).join(' · '))
+    refreshMode()
     refreshBilingualButton()
     if (!keepClock) clock.start()
     refreshPlaybackControls()
-    setMode(active.displayKind === 'source' ? 'sourcefile' : 'timeline')
     refreshCorrectionButton()
     if (!active.matchLines.length) setCalibrationDetail(`没有找到与当前版本匹配的${dialogueLanguageLabel()}字幕，无法用对白校正。可输入时间码跳转。`)
     if (!clock.isPaused) startPolling()
     lastTimelineText = null
     tickTimeline(true)
-    if (active !== cached && active !== previousDisplay) {
-      const saved = await saveSubtitles(bridge, key, active)
-      if (version !== lookupVersion) return
-      if (!saved) showPhoneNotice('track', 'error', '字幕未保存', true)
-    }
-    if (active.displayKind === 'source') void prepareTranslatedTrack(active, key, version)
+    // Saving a whole film can take seconds, so the translation does not wait for it.
+    const original = active
+    const saving = Promise.resolve().then(() => original === cached || kept || saveSubtitles(bridge, key, original))
+    if (active.displayKind === 'source') void prepareTranslatedTrack(active, key, saving)
+    const saved = await saving
+    if (version !== lookupVersion) return
+    if (!saved) showPhoneNotice('track', 'error', '字幕未保存', true)
   } catch (error) {
     if (version !== lookupVersion) return
+    if (unchanged) {
+      setPlaybackFileDetail('新字幕加载失败，仍显示原来的字幕', false)
+      return
+    }
     setMode('unavailable')
     setStatus('error', error instanceof NoSubtitleTracksError ? '' : '字幕加载失败')
     if (typeof edition === 'object') setEditionDetail('这个字幕文件暂时不可用，请选择其他文件。')
@@ -406,14 +480,16 @@ async function chooseMovie(choice: MovieChoice, keepPosition = false, keepDispla
 function cancelTranslation() {
   translationRequest?.abort()
   translationRequest = null
+  translation = null
 }
 
-async function prepareTranslatedTrack(active: ResolvedMovie, key: string, version: number) {
+/** Show and save a translation of the whole track, once `saving` the original has ended. */
+async function prepareTranslatedTrack(active: ResolvedMovie, key: string, saving: Promise<unknown> = Promise.resolve()) {
   if (translationRequest) return
   const request = new AbortController()
   translationRequest = request
   const sharedKey = attachedTranslationKey
-  const current = () => !request.signal.aborted && version === lookupVersion && movie === active
+  const current = () => !request.signal.aborted && movie === active
   try {
     // A change of microphone language can need a different calibration track.
     // The Chinese translation of this exact attached file can play offline.
@@ -424,31 +500,46 @@ async function prepareTranslatedTrack(active: ResolvedMovie, key: string, versio
     let displayLines = reuse ? shared.displayLines : undefined
     if (!displayLines) {
       if (!hasServiceAccess()) return
-      const hasClaude = await translationConfigured()
+      const hasTranslator = await translationConfigured()
       if (!current()) return
-      if (!hasClaude) {
+      if (!hasTranslator) {
         showPhoneNotice('track', 'listening', '翻译未配置', true)
         return
       }
-      showPhoneNotice('track', 'connecting', '翻译中')
-      displayLines = await translateTrack(active.title, active.displayLines, request.signal)
+      const lines = active.displayLines
+      translation = translateTrack(active.title, lines, nextLineIndex(lines, clock.elapsed()), (first, texts) => {
+        if (!current()) return
+        const piece = texts.map((text, n) => ({ ...lines[first + n], text }))
+        if (/^zh/i.test(SUB_TARGET) && !isValidChineseTrack(piece)) return
+        for (const [n, { text }] of piece.entries()) translatedLines.set(lineKey(lines[first + n]), text)
+        refreshMode()
+        refreshBilingualButton()
+        tickTimeline(true)
+      }, request.signal)
+      refreshMode()
+      displayLines = await translation.done
       if (!current()) return
     }
     if (/^zh/i.test(SUB_TARGET) && !isValidChineseTrack(displayLines)) throw new Error('译文语言与目标不符')
     const complete: ResolvedMovie = { ...active, displayLines, displayLanguage: SUB_TARGET, displayKind: 'translated' }
     movie = complete
+    translation = null
+    refreshMode()
     refreshBilingualButton()
-    const saves = [saveSubtitles(bridge, key, complete)]
+    const saves = [saving.then(() => saveSubtitles(bridge, key, complete))]
     if (sharedKey && !reuse) saves.push(saveSubtitles(bridge, sharedKey, { ...complete, matchLines: [], paired: false }))
     lastTimelineText = null
-    setMode('timeline')
     if (!reuse) showPhoneNotice('track', clock.isPaused ? 'paused' : 'listening', '翻译完成', true)
     tickTimeline(true)
     if ((await Promise.all(saves)).includes(false) && movie === complete) showPhoneNotice('track', 'error', '字幕未保存', true)
   } catch {
     if (!request.signal.aborted && movie === active) showPhoneNotice('track', 'error', '翻译失败', true)
   } finally {
-    if (translationRequest === request) translationRequest = null
+    if (translationRequest === request) {
+      translationRequest = null
+      translation = null
+      refreshMode()
+    }
   }
 }
 
@@ -590,6 +681,7 @@ async function correctSubtitles() {
       return
     }
     clock.nudge(position - playbackAtSpeech)
+    focusTranslation()
     stopAfterLastCue = true
     if (ended) {
       ended = false
@@ -648,6 +740,7 @@ function playFrom(position: number) {
   // beyond its last cue keeps the film clock running through the silence.
   stopAfterLastCue = position < lastCueEnd(movie)
   clock.seek(position)
+  focusTranslation()
   void showCalibrationNotice(null)
   refreshPlaybackControls()
   startPolling()
@@ -717,10 +810,11 @@ if (BETA_ACCESS) await mountBetaAccess(bridge, () => {
   if (!hasServiceAccess()) {
     cancelCorrection()
     cancelTranslation()
+    refreshMode()
   } else if (activeCacheKey && movie?.displayKind === 'source' && !translationRequest) {
-    void prepareTranslatedTrack(movie, activeCacheKey, lookupVersion)
+    void prepareTranslatedTrack(movie, activeCacheKey)
   } else if (selectedChoice && !movie?.matchLines.length) {
-    void chooseMovie(selectedChoice, true, true)
+    void chooseMovie(selectedChoice, true, withoutOriginal(movie))
   }
 })
 registerCorrectAction(correctSubtitles)
@@ -739,7 +833,7 @@ registerDialogueLanguage(language => {
     selectedFile = undefined
     subtitleFiles = []
   }
-  if (selectedChoice) void chooseMovie(selectedChoice, true, editionMode !== 'manual')
+  if (selectedChoice) void chooseMovie(selectedChoice, true, editionMode !== 'manual' ? withoutOriginal(movie) : null)
 })
 registerEditionActions(mode => {
   if (cleanedUp || mode === editionMode) return
@@ -756,15 +850,15 @@ registerEditionActions(mode => {
   clearSubtitleHistory()
   void chooseMovie(selectedChoice, true)
 })
-registerMoviePickHandler(chooseMovie)
-registerPlaybackEnglishActions(file => {
+registerMoviePickHandler(choice => { void chooseMovie(choice) })
+registerPlaybackFileActions(file => {
   if (cleanedUp) return
   if (!selectedChoice || (editionMode === 'manual' && !selectedFile)) {
-    stagedEnglishFile = file ? { file, filmId: selectedChoice?.imdbId } : undefined
-    setPlaybackEnglishDetail(file?.name ?? '', Boolean(file))
+    stagedPlaybackFile = file ? { file, filmId: selectedChoice?.imdbId } : undefined
+    setPlaybackFileDetail(file?.name ?? '', Boolean(file))
     return
   }
-  changeEnglishFile(selectedChoice.imdbId, selectionKey(), file)
-  clearSubtitleHistory()
-  void chooseMovie(selectedChoice, true)
+  changePlaybackFile(selectedChoice.imdbId, selectionKey(), file)
+  if (!movie) clearSubtitleHistory()
+  void chooseMovie(selectedChoice, true, movie)
 })

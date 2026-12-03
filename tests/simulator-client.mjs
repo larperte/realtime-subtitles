@@ -404,18 +404,18 @@ try {
 
     await select(fixtureTitle, fixtureTitle + ' (2026)')
     if (await translationConfigured()) {
-      await until(() => fixtureResult?.displayKind === 'translated', 'Complete Claude file', 75000)
+      await until(() => fixtureResult?.displayKind === 'translated', 'Complete translated file', 75000)
       const lines = fixtureResult.displayLines
       if (jobs !== 1 || mic || unexpectedMicOpens || micOpens !== 2 || uploads !== 1 || quoteLookups || lines.length !== original.length || !lines.every((l, i) =>
         l.start === i * 60000 && l.end === i * 60000 + 58500 && /\p{Script=Han}/u.test(l.text))) throw new Error('Invalid translated SRT timeline')
       const srt = serializeSrt(lines)
       if (!srt.includes('00:05:00,000 --> 00:05:58,500') || !srt.includes(lines.at(-1).text)) throw new Error('The automatically saved subtitle file is incomplete')
-      await report('complete', { provider: 'Anthropic Console', cues: lines.length, fileTranslationRequests: jobs,
+      await report('complete', { provider: 'Gemini', cues: lines.length, fileTranslationRequests: jobs,
         mic, micOpens, uploads, quoteLookups, first: lines[0].text, last: lines.at(-1).text, srt })
     } else {
       await until(() => mode() === '原文字幕' && !mic, 'English SRT fallback')
       if (unexpectedMicOpens || micOpens !== 2 || uploads !== 1 || quoteLookups || jobs) throw new Error('English-file fallback reopened the mic')
-      await report('complete', { claude: 'skipped_missing_key', mode: mode(), mic, micOpens, uploads, quoteLookups })
+      await report('complete', { translation: 'skipped_missing_key', mode: mode(), mic, micOpens, uploads, quoteLookups })
     }
   }
 } catch (error) {

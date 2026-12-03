@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url'
 import { defineConfig, loadEnv, type ProxyOptions } from 'vite'
-import { claudeSubtitles } from './server/claude.mjs'
+import { geminiSubtitles } from './server/gemini.mjs'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 const publicSettings = [
@@ -23,12 +23,11 @@ function provider(endpoint: string, headers: Record<string, string>): ProxyOptio
 }
 
 export default defineConfig(({ mode }) => {
-  const env = { ...loadEnv(mode, root, ['VITE_', 'ANTHROPIC_']), ...process.env }
-  const apiKey = env.ANTHROPIC_API_KEY?.trim()
-  const translate = claudeSubtitles({
-    apiKey, workspaceId: env.ANTHROPIC_WORKSPACE_ID?.trim(),
+  const env = { ...loadEnv(mode, root, ['VITE_', 'GEMINI_']), ...process.env }
+  const translate = geminiSubtitles({
+    apiKey: env.GEMINI_API_KEY?.trim(),
     cacheDir: env.EVEN_SUBTITLE_CACHE_DIR || undefined,
-    model: env.ANTHROPIC_MODEL?.trim() || undefined, language: env.VITE_TARGET_LANGUAGE?.trim() || undefined,
+    model: env.GEMINI_MODEL?.trim() || undefined, language: env.VITE_TARGET_LANGUAGE?.trim() || undefined,
   })
   const beta = env.VITE_BETA_ACCESS === '1'
   const flags = {
@@ -50,7 +49,7 @@ export default defineConfig(({ mode }) => {
   return {
     base: './',
     plugins: [{
-      name: 'claude-subtitle-service',
+      name: 'subtitle-translation-service',
       configureServer(server) { server.middlewares.use(translate) },
       configurePreviewServer(server) { server.middlewares.use(translate) },
     }],

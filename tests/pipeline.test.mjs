@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer as createHttpServer } from 'node:http'
 import { after, before, test } from 'node:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -89,6 +91,7 @@ async function launch(t, config = {}) {
     const req = route.request(), url = new URL(req.url()), path = url.pathname
     const json = (data, status = 200) => route.fulfill({ json: data, status })
     if (url.hostname === 'v3-cinemeta.strem.io') {
+      if (path.startsWith('/meta/')) return json({ meta: { runtime: opts.runtime?.(path.split('/').pop().slice(0, -5)) } })
       if (opts.catalogError) return json({}, 503)
       const query = decodeURIComponent(path.split('search=')[1].slice(0, -5))
       return json({ metas: await opts.catalog(query) })
@@ -120,12 +123,13 @@ async function launch(t, config = {}) {
       return json({ results: { channels: [{ alternatives: [{ transcript, confidence: opts.confidence, words: opts.words }] }] } }, opts.sttStatus ?? 200)
     }
     if (path === '/api/translate-track') {
-      if (req.method() === 'GET') return json({ configured: opts.claudeReady ?? config.settings === undefined })
+      if (req.method() === 'GET') return json({ configured: opts.translatorReady ?? config.settings === undefined })
       const body = req.postDataJSON()
-      assert.deepEqual(Object.keys(body).sort(), ['cues', 'title'])
+      assert.deepEqual(Object.keys(body).sort(), ['at', 'cues', 'title'])
       assert.equal(req.headers()['x-api-key'], undefined)
       assert.equal(req.headers().authorization, undefined)
       calls.translations.push(body)
+      if (opts.stream) return route.continue({ url: opts.stream })
       return json({ translations: await opts.translate(body.cues) }, opts.llmStatus ?? 200)
     }
     if (url.hostname === 'subtitle.test') return route.fulfill({ body: opts.directSrt ?? subtitles('direct', 'zhs') })
@@ -351,8 +355,8 @@ test('an English SRT attached before picking the film pairs with existing Chines
   const { page, pick, mode, calls } = await launch(t, {
     languages: ['zhs', 'eng'], track: (id, lang) => lang === 'zhs' ? playbackFile('srt', chinese) : subtitles(id, lang),
   })
-  await page.getByText('使用片源英文字幕', { exact: true }).click()
-  await page.locator('#playbackEnglishFile').setInputFiles({
+  await page.getByText('使用片源字幕', { exact: true }).click()
+  await page.locator('#playbackFile').setInputFiles({
     name: 'My copy.en.srt', mimeType: 'application/x-subrip', buffer: Buffer.from(playbackFile('srt', english)),
   })
   await pick()
@@ -377,8 +381,8 @@ test('attaching playback English after downloading Chinese reuses the cached mat
   assert.equal(await page.locator('#subtitle').innerText(), chinese(0))
   assert.ok(await page.locator('#correct').isDisabled())
   assert.deepEqual(calls.downloads.map(d => d.lang), ['zhs'])
-  await page.getByText('使用片源英文字幕', { exact: true }).click()
-  await page.locator('#playbackEnglishFile').setInputFiles({
+  await page.getByText('使用片源字幕', { exact: true }).click()
+  await page.locator('#playbackFile').setInputFiles({
     name: 'Local playback.srt', mimeType: 'application/x-subrip', buffer: Buffer.from(playbackFile('srt', english)),
   })
   await page.locator('#bilingual:not(:disabled)').click()
@@ -388,12 +392,12 @@ test('attaching playback English after downloading Chinese reuses the cached mat
   assert.equal(calls.translations.length, 0)
 })
 
-test('the same imported English track keeps its Chinese translation across dialogue languages with providers and Claude offline', async t => {
+test('the same imported English track keeps its Chinese translation across dialogue languages with providers and translation offline', async t => {
   const { page, pick, mode, calls, opts, speak } = await launch(t, { languages: [] })
   const language = page.locator('#dialogueLanguage')
   await language.selectOption('ko')
-  await page.getByText('使用片源英文字幕', { exact: true }).click()
-  await page.locator('#playbackEnglishFile').setInputFiles({
+  await page.getByText('使用片源字幕', { exact: true }).click()
+  await page.locator('#playbackFile').setInputFiles({
     name: 'Same film.en.srt', mimeType: 'application/x-subrip', buffer: Buffer.from(subtitles('upload', 'eng')),
   })
   await pick()
@@ -404,7 +408,7 @@ test('the same imported English track keeps its Chinese translation across dialo
 
   opts.addonStatus = 503
   opts.restStatus = 503
-  opts.claudeReady = false
+  opts.translatorReady = false
   opts.llmStatus = 503
   await language.selectOption('en')
   await page.locator('#bilingual:not(:disabled)').click({ timeout: 3500 })
@@ -439,8 +443,8 @@ test('a Japanese film plays a translation of its attached English VTT and keeps 
   // Both listings claim this same cut and match the opening; their timings
   // diverge from the playback copy after the first act.
   opts.releases = id => cutFiles(id, ['theatrical-zhs', 'theatrical-jpn'])
-  await page.getByText('使用片源英文字幕', { exact: true }).click()
-  await page.locator('#playbackEnglishFile').setInputFiles({
+  await page.getByText('使用片源字幕', { exact: true }).click()
+  await page.locator('#playbackFile').setInputFiles({
     name: 'Streaming captions.vtt', mimeType: 'text/vtt', buffer: Buffer.from(playbackFile('vtt', english)),
   })
   await mode('影片字幕')
@@ -467,29 +471,29 @@ test('a Japanese film plays a translation of its attached English VTT and keeps 
   assert.equal(calls.stt.length, 0)
 })
 
-test('rejecting a mislabeled English file keeps the paused subtitles and accepts a corrected file of the same name', async t => {
+test('rejecting a file that is not an original track keeps the paused subtitles and accepts a corrected file of the same name', async t => {
   const { page, pick, mode, calls, status } = await launch(t, { languages: [] })
-  const input = page.locator('#playbackEnglishFile')
-  const detail = page.locator('#playbackEnglishDetail')
+  const input = page.locator('#playbackFile')
+  const detail = page.locator('#playbackFileDetail')
   const attach = body => input.setInputFiles({
     name: 'Feature.en.srt', mimeType: 'application/x-subrip', buffer: Buffer.from(body),
   })
   const good = subtitles('feature', 'eng')
-  await page.getByText('使用片源英文字幕', { exact: true }).click()
+  await page.getByText('使用片源字幕', { exact: true }).click()
   await attach(good)
   await pick()
   await mode('影片字幕')
   await seekFromPhone(page, '40:01')
   await page.locator('#pausePlayback').click()
   const paused = await status()
-  await attach(playbackFile('srt', () => 'このファイルは日本語です。'))
-  await detail.filter({ hasText: '不像英文字幕' }).waitFor()
+  await attach(playbackFile('srt', () => '这个文件是中文。'))
+  await detail.filter({ hasText: '只支持英语、日语或韩语字幕' }).waitFor()
   await mode('影片字幕')
   await page.clock.fastForward(3500)
   assert.equal(await status(), paused)
   assert.equal(await page.locator('#subtitle').innerText(), '整轨译文3')
   await attach(good)
-  await page.waitForFunction(() => document.querySelector('#playbackEnglishDetail').textContent === 'Feature.en.srt')
+  await page.waitForFunction(() => document.querySelector('#playbackFileDetail').textContent === 'Feature.en.srt')
   await mode('影片字幕')
   assert.equal(await status(), paused)
   assert.equal(await page.locator('#subtitle').innerText(), '整轨译文3')
@@ -503,8 +507,8 @@ test('attached English supplies the translation while same-timeline Japanese sup
     languages: ['jpn'], track: () => playbackFile('srt', japanese), transcript: dialogueTracks.ja.line,
   })
   await page.locator('#dialogueLanguage').selectOption('ja')
-  await page.getByText('使用片源英文字幕', { exact: true }).click()
-  await page.locator('#playbackEnglishFile').setInputFiles({
+  await page.getByText('使用片源字幕', { exact: true }).click()
+  await page.locator('#playbackFile').setInputFiles({
     name: 'My movie.en.srt', mimeType: 'application/x-subrip', buffer: Buffer.from(playbackFile('srt', english)),
   })
   await pick()
@@ -517,6 +521,68 @@ test('attached English supplies the translation while same-timeline Japanese sup
   await page.getByText('校正完成', { exact: true }).waitFor({ timeout: 2500 })
   await waitForSubtitle(page, '整轨译文41\n' + dialogueTracks.ja.line)
   assert.deepEqual(calls.stt.map(request => request.language), ['ja'])
+})
+
+test('an attached Japanese file is translated ahead of an online English file and the phone names its origin', async t => {
+  const japanese = i => '次の電車は' + i + '時に到着しますか。'
+  const { page, pick, mode, calls } = await launch(t, { languages: ['eng'] })
+  await page.locator('#dialogueLanguage').selectOption('ja')
+  await page.getByText('使用片源字幕', { exact: true }).click()
+  await page.locator('#playbackFile').setInputFiles({
+    name: '片源.ja.srt', mimeType: 'application/x-subrip', buffer: Buffer.from(playbackFile('srt', japanese)),
+  })
+  await pick()
+  await mode('影片字幕')
+  assert.deepEqual(calls.translations.map(body => body.cues.map(line => line.text)), [Array.from({ length: 80 }, (_, i) => japanese(i))])
+  assert.match(await page.locator('#editionDetail').innerText(), /翻译原文：片源自带字幕/)
+  assert.ok(await page.locator('#correct').isEnabled())
+})
+
+test('Chinese that stops halfway gives way to a full translation, and the phone marks an unconfirmed original', async t => {
+  const { page, pick, mode, calls } = await launch(t, {
+    languages: ['zhs', 'eng'], runtime: () => '82 min',
+    track: (_id, lang) => lang === 'zhs' ? playbackFile('srt', i => '上半部第' + i + '句').split('\n\n').slice(0, 38).join('\n\n') :
+      playbackFile('srt', i => 'We keep talking until the end ' + i + '.'),
+  })
+  await pick()
+  await mode('影片字幕')
+  assert.equal(calls.translations.length, 1)
+  assert.match(await page.locator('#editionDetail').innerText(), /翻译原文：来源未确认/)
+  await seekFromPhone(page, '1:15:01')
+  await waitForSubtitle(page, '整轨译文76')
+  await page.reload()
+  await pick()
+  await mode('影片字幕')
+  assert.match(await page.locator('#editionDetail').innerText(), /翻译原文：来源未确认/)
+  assert.equal(calls.translations.length, 1)
+})
+
+test('a half film cached by an older version is replaced by a full translation', async t => {
+  const half = playbackFile('srt', i => '上半部第' + i + '句').split('\n\n').slice(0, 38).join('\n\n')
+  const { page, pick, mode, calls, opts } = await launch(t, { languages: ['zhs'], track: () => half })
+  await pick()
+  await mode('影片字幕')
+  assert.equal(calls.translations.length, 0)
+  opts.languages = ['zhs', 'eng']
+  opts.runtime = () => '82 min'
+  opts.track = (_id, lang) => lang === 'zhs' ? half : playbackFile('srt', i => 'We keep talking until the end ' + i + '.')
+  await page.reload()
+  await pick()
+  await mode('影片字幕')
+  await page.waitForFunction(() => document.querySelector('#editionDetail').textContent.includes('翻译原文'))
+  assert.equal(calls.translations.length, 1)
+})
+
+test('half a film is still shown, with a note, when nothing else exists', async t => {
+  const { page, pick, mode, calls } = await launch(t, {
+    languages: ['zhs'], runtime: () => '82 min',
+    track: () => playbackFile('srt', i => '上半部第' + i + '句').split('\n\n').slice(0, 38).join('\n\n'),
+  })
+  await pick()
+  await mode('影片字幕')
+  await waitForSubtitle(page, '上半部第0句')
+  assert.match(await page.locator('#editionDetail').innerText(), /只找到部分字幕/)
+  assert.equal(calls.translations.length, 0)
 })
 
 test('film cut selection keeps the playhead and isolates the cache, bilingual display and calibration', async t => {
@@ -677,7 +743,7 @@ test('manual film cut selection plays the exact unlabelled file and reports when
       if (url.pathname.endsWith('/download')) {
         return { link: 'https://subs5.strem.io/' + films[0].id + '/' + (req.postDataJSON().file_id === 822 ? 'Sunrise' : 'Archive') }
       }
-      if (!url.searchParams.get('languages')?.startsWith('zh')) return { data: [] }
+      if (!url.searchParams.get('languages')?.includes('zh-cn')) return { data: [] }
       const second = url.searchParams.get('page') === '2'
       return { total_pages: 2, data: [{ attributes: {
         language: 'zh-cn', fps: 23.976, release: second ? 'One.Film.1995.Sunrise.BluRay' : 'One.Film.1995.FirstPage',
@@ -732,7 +798,7 @@ for (const stage of ['file list', 'file lookup']) {
       ],
       rest(url) {
         if (url.pathname.endsWith('/download')) return { link: 'https://subs5.strem.io/' + films[0].id + '/zhs' }
-        if (url.searchParams.get('imdb_id') === '101' && url.searchParams.get('languages')?.startsWith('zh')) {
+        if (url.searchParams.get('imdb_id') === '101' && url.searchParams.get('languages')?.includes('zh-cn')) {
           return { data: [{ attributes: { language: 'zh-cn', release: 'East.Disc.1080p',
             files: [{ file_id: 918 }], feature_details: { imdb_id: 101 } } }] }
         }
@@ -1029,7 +1095,7 @@ test('a late full-file translation cannot overwrite a newer movie', async t => {
   const { page, opts, mode, pick } = await launch(t, {
     languages: ['eng'], translate: async cues => { started.release(); await slow.promise; return cues.map(() => '过时译文') },
   })
-  await pick(); await mode('原文字幕'); await started.promise
+  await pick(); await mode('翻译中'); await started.promise
   opts.languages = ['eng', 'zhs']
   await pick('2015', 'Other'); await mode('影片字幕')
   slow.release(); await sleep(150)
@@ -1742,8 +1808,8 @@ test('English plays during whole-file preparation, switches on the same clock, a
   const { page, calls, mode, pick, mic } = await launch(t, {
     languages: ['eng'], translate: async cues => { first.release(); await ready.promise; return cues.map((_, i) => '译文' + i) },
   })
-  await pick(); await first.promise; await mode('原文字幕'); assert.equal(await mic(), false)
-  assert.equal(await page.locator('#status').innerText(), '翻译中')
+  await pick(); await first.promise; await mode('翻译中'); assert.equal(await mic(), false)
+  assert.match(await page.locator('#status').innerText(), /^播放中\s*00:00$/)
   assert.ok(await page.locator('#bilingual').isDisabled())
   await page.clock.fastForward(2300); assert.equal(await page.locator('#subtitle').innerText(), 'Our second line')
   ready.release(); await mode('影片字幕'); assert.equal(await page.locator('#subtitle').innerText(), '译文1')
@@ -1758,8 +1824,233 @@ test('English plays during whole-file preparation, switches on the same clock, a
   assert.deepEqual(calls.addons, ['tt0000101'])
 })
 
-test('an English file stays playable with Claude unconfigured', async t => {
-  const { page, calls, pick, mode, mic } = await launch(t, { languages: ['eng'], claudeReady: false })
+// A translation service whose pieces the test sends one at a time.
+async function pieces(t) {
+  const viewers = []
+  const service = createHttpServer((req, res) => {
+    req.resume()
+    viewers.push({
+      send: (first, texts) => res.write(JSON.stringify({ first, texts }) + '\n'),
+      finish: () => res.end(JSON.stringify({ done: true }) + '\n'),
+      fail: () => res.end(JSON.stringify({ error: 'gemini_unavailable' }) + '\n'),
+      drop: () => res.destroy(),
+      get left() { return res.destroyed },
+    })
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Access-Control-Allow-Origin': '*' })
+    res.flushHeaders()
+  }).listen(0, '127.0.0.1')
+  await once(service, 'listening')
+  t.after(() => { service.closeAllConnections(); service.close() })
+  async function until(n) { while (viewers.length < n) await sleep(5); return viewers[n - 1] }
+  return { url: 'http://127.0.0.1:' + service.address().port + '/api/translate-track', viewers, until }
+}
+const english = i => 'We are on the train at stop ' + i + '.'
+const chinese = (first, count) => Array.from({ length: count }, (_, i) => '火车到了第' + (first + i) + '站。')
+
+test('Chinese replaces the original piece by piece while the film time stays in the header', async t => {
+  const service = await pieces(t)
+  const { page, calls, mode, pick, mic, status } = await launch(t, {
+    languages: ['eng'], stream: service.url, track: () => playbackFile('srt', english),
+  })
+  await pick(); await mode('翻译中')
+  const viewer = await service.until(1)
+  assert.equal(calls.translations[0].at, 0)
+  assert.match(await status(), /^播放中 00:0\d$/)
+  assert.equal(await page.locator('#subtitle').innerText(), english(0))
+  assert.ok(await page.locator('#bilingual').isDisabled())
+  viewer.send(0, chinese(0, 20))
+  await waitForSubtitle(page, '火车到了第0站。')
+  await mode('翻译中')
+  await page.clock.runFor(200)
+  assert.equal((await readGlasses(page))[0], '火车到了第0站。')
+  assert.match(await status(), /^播放中 00:0\d$/)
+  // Both languages are available for the lines that are ready.
+  await page.locator('#bilingual').click()
+  await waitForSubtitle(page, '火车到了第0站。\n' + english(0))
+  // Lines that are not ready show the original, and take over later on their own.
+  await seekFromPhone(page, '0:25:01')
+  await waitForSubtitle(page, english(25))
+  const jumped = await service.until(2)
+  assert.equal(calls.translations[1].at, 25)
+  jumped.send(0, chinese(0, 20))
+  jumped.send(25, chinese(25, 20))
+  await waitForSubtitle(page, '火车到了第25站。\n' + english(25))
+  // A line that is ready replaces the original during a pause too.
+  await seekFromPhone(page, '0:50:01')
+  await page.locator('#pausePlayback').click()
+  await waitForSubtitle(page, english(50))
+  await mode('翻译中')
+  assert.match(await status(), /^⏸暂停中 50:0\d$/)
+  const last = await service.until(3)
+  last.send(50, chinese(50, 20))
+  await waitForSubtitle(page, '火车到了第50站。\n' + english(50))
+  last.send(0, chinese(0, 50)); last.send(70, chinese(70, 10)); last.finish()
+  await mode('影片字幕')
+  assert.match(await status(), /^⏸暂停中 50:0\d$/)
+  await page.reload(); await pick(); await mode('影片字幕')
+  await seekFromPhone(page, '1:19:01')
+  await waitForSubtitle(page, '火车到了第79站。')
+  assert.equal(calls.translations.length, 3); assert.equal(await mic(), false); assert.equal(calls.stt.length, 0)
+})
+
+test('a slow save of the original does not delay the translation or replace it later', async t => {
+  const service = await pieces(t)
+  const { page, calls, mode, pick } = await launch(t, {
+    languages: ['eng'], stream: service.url, track: () => playbackFile('srt', english),
+  })
+  await page.evaluate(() => { window.deviceStorageWait = new Promise(resolve => { window.finishSaving = resolve }) })
+  await pick(); await mode('翻译中')
+  const viewer = await service.until(1)
+  viewer.send(0, chinese(0, 80)); viewer.finish()
+  await mode('影片字幕')
+  await waitForSubtitle(page, '火车到了第0站。')
+  await page.evaluate(() => window.finishSaving())
+  await page.waitForFunction(() => Object.values(localStorage).some(value => value.includes('火车到了第79站')))
+  await page.reload(); await pick(); await mode('影片字幕')
+  await waitForSubtitle(page, '火车到了第0站。')
+  assert.equal(calls.translations.length, 1)
+})
+
+test('a jump asks for the new scene first, and not for a scene that is ready or on its way', async t => {
+  const service = await pieces(t)
+  const { page, calls, mode, pick } = await launch(t, {
+    languages: ['eng'], stream: service.url, track: () => playbackFile('srt', english),
+  })
+  await pick(); await mode('翻译中')
+  const first = await service.until(1)
+  first.send(0, chinese(0, 20))
+  await waitForSubtitle(page, '火车到了第0站。')
+  await seekFromPhone(page, '0:05:01'); await waitForSubtitle(page, '火车到了第5站。')
+  assert.equal(calls.translations.length, 1)
+  await seekFromPhone(page, '0:40:01')
+  await service.until(2)
+  assert.equal(calls.translations[1].at, 40)
+  while (!first.left) await sleep(5)
+  await seekFromPhone(page, '0:43:01'); await waitForSubtitle(page, english(43))
+  assert.equal(calls.translations.length, 2)
+  await seekFromPhone(page, '0:10:30')
+  const third = await service.until(3)
+  // Between two lines, the next one matters.
+  assert.equal(calls.translations[2].at, 11)
+  third.send(0, chinese(0, 80)); third.finish()
+  await mode('影片字幕')
+  assert.equal(calls.translations.length, 3)
+})
+
+test('a failure halfway keeps the Chinese lines, saves no partial film, and a new pick continues', async t => {
+  const service = await pieces(t)
+  const { page, calls, mode, pick, status } = await launch(t, {
+    languages: ['eng'], stream: service.url, track: () => playbackFile('srt', english),
+  })
+  await pick(); await mode('翻译中')
+  const first = await service.until(1)
+  first.send(0, chinese(0, 20))
+  await waitForSubtitle(page, '火车到了第0站。')
+  first.fail()
+  await page.getByText('翻译失败', { exact: true }).waitFor()
+  await mode('部分翻译')
+  await page.clock.fastForward(2500)
+  assert.match(await status(), /^播放中 00:0\d$/)
+  await seekFromPhone(page, '0:19:01'); await waitForSubtitle(page, '火车到了第19站。')
+  await seekFromPhone(page, '0:20:01'); await waitForSubtitle(page, english(20))
+  assert.equal(calls.translations.length, 1)
+  const saved = await page.evaluate(() => Object.entries(localStorage).filter(([, value]) => value.includes('火车')).length)
+  assert.equal(saved, 0)
+  await pick()
+  const second = await service.until(2)
+  second.send(0, chinese(0, 80)); second.finish()
+  await mode('影片字幕')
+  await seekFromPhone(page, '0:20:01'); await waitForSubtitle(page, '火车到了第20站。')
+})
+
+test('a lost connection is opened again, and a piece in another language is not shown', async t => {
+  const service = await pieces(t)
+  const { page, calls, mode, pick } = await launch(t, {
+    languages: ['eng'], stream: service.url, track: () => playbackFile('srt', english),
+  })
+  await pick(); await mode('翻译中')
+  const first = await service.until(1)
+  first.send(0, Array.from({ length: 20 }, (_, i) => 'Une autre langue ' + i))
+  first.send(20, chinese(20, 20))
+  await seekFromPhone(page, '0:21:01'); await waitForSubtitle(page, '火车到了第21站。')
+  first.drop()
+  await page.clock.fastForward(1200)
+  const second = await service.until(2)
+  await mode('翻译中')
+  await seekFromPhone(page, '0:00:01'); await waitForSubtitle(page, english(0))
+  second.send(0, chinese(0, 80)); second.finish()
+  await mode('影片字幕')
+  assert.equal(calls.translations.length, 2)
+})
+
+test('importing a file keeps the current subtitles on screen until the new ones are ready', async t => {
+  const lookup = gate(), started = gate()
+  let wait = false
+  const { page, mode, pick, status, opts } = await launch(t, {
+    languages: ['zhs', 'eng'],
+    beforeAddon: async () => { if (wait) { started.release(); await lookup.promise } },
+    track: (_id, lang) => playbackFile('srt', lang === 'zhs' ? i => '旧字幕第' + i + '句' : english),
+  })
+  await pick(); await mode('影片字幕')
+  await page.locator('#bilingual').click()
+  await seekFromPhone(page, '0:30:01'); await waitForSubtitle(page, '旧字幕第30句\n' + english(30))
+  wait = true
+  // The imported copy has another timeline, so it needs a new lookup.
+  opts.track = (_id, lang) => playbackFile('srt', lang === 'zhs' ? i => '新字幕第' + i + '句' : english, i => 21000 + i * 137)
+  await page.getByText('使用片源字幕', { exact: true }).click()
+  const importFile = (name, text) => page.locator('#playbackFile').setInputFiles({ name, mimeType: 'application/x-subrip', buffer: Buffer.from(text) })
+  await importFile('copy.srt', playbackFile('srt', i => 'A different copy of the film ' + i + '.', i => 21000 + i * 137))
+  await started.promise
+  await page.clock.runFor(400)
+  assert.equal(await page.locator('#subtitle').innerText(), '旧字幕第30句\n' + english(30))
+  assert.deepEqual((await readGlasses(page))[0].split('\n').length >= 2, true)
+  await mode('影片字幕')
+  assert.match(await status(), /^播放中 30:0\d$/)
+  assert.match(await page.locator('#playbackFileDetail').innerText(), /正在准备字幕…/)
+  assert.ok(await page.locator('#correct').isEnabled())
+  lookup.release()
+  await page.waitForFunction(() => !document.querySelector('#playbackFileDetail').textContent.includes('正在准备字幕'))
+  assert.match(await page.locator('#playbackFileDetail').innerText(), /copy\.srt/)
+  assert.match(await status(), /^播放中 30:0\d$/)
+  assert.doesNotMatch(await page.locator('#subtitle').innerText(), /旧字幕/)
+  // A file that cannot be read changes nothing.
+  const shown = await page.locator('#subtitle').innerText()
+  await importFile('broken.srt', 'no time codes')
+  await page.waitForFunction(() => !document.querySelector('#playbackFileDetail').textContent.includes('正在准备字幕'))
+  assert.equal(await page.locator('#subtitle').innerText(), shown)
+  assert.match(await page.locator('#playbackFileDetail').innerText(), /copy\.srt · ./)
+})
+
+test('a translation goes on while an imported file is prepared, and stops when that file takes over', async t => {
+  const service = await pieces(t)
+  const lookup = gate(), started = gate()
+  let wait = false
+  const { page, calls, mode, pick } = await launch(t, {
+    languages: ['eng'], stream: service.url, track: () => playbackFile('srt', english),
+    beforeAddon: async () => { if (wait) { started.release(); await lookup.promise } },
+  })
+  await pick(); await mode('翻译中')
+  const first = await service.until(1)
+  wait = true
+  await page.getByText('使用片源字幕', { exact: true }).click()
+  await page.locator('#playbackFile').setInputFiles({ name: 'copy.srt', mimeType: 'application/x-subrip',
+    buffer: Buffer.from(playbackFile('srt', i => 'My own copy says this ' + i + '.')) })
+  await started.promise
+  first.send(0, chinese(0, 20))
+  await waitForSubtitle(page, '火车到了第0站。')
+  await mode('翻译中')
+  lookup.release()
+  const second = await service.until(2)
+  assert.equal(calls.translations[1].cues[0].text, 'My own copy says this 0.')
+  while (!first.left) await sleep(5)
+  await waitForSubtitle(page, 'My own copy says this 0.')
+  second.send(0, chinese(100, 80)); second.finish()
+  await mode('影片字幕')
+  await waitForSubtitle(page, '火车到了第100站。')
+})
+
+test('an English file stays playable with translation unconfigured', async t => {
+  const { page, calls, pick, mode, mic } = await launch(t, { languages: ['eng'], translatorReady: false })
   await pick(); await mode('原文字幕'); await page.getByText('翻译未配置', { exact: true }).waitFor()
   assert.ok(await page.locator('#bilingual').isDisabled())
   assert.equal(await page.locator('#subtitle').innerText(), 'At the beginning')
@@ -1767,7 +2058,7 @@ test('an English file stays playable with Claude unconfigured', async t => {
 })
 
 test('an English-only original remains available after reopening with the subtitle providers offline', async t => {
-  const { page, calls, opts, pick, mode } = await launch(t, { languages: ['eng'], claudeReady: false })
+  const { page, calls, opts, pick, mode } = await launch(t, { languages: ['eng'], translatorReady: false })
   await pick(); await mode('原文字幕')
   const downloaded = calls.downloads.length
   opts.languages = []
@@ -1777,7 +2068,7 @@ test('an English-only original remains available after reopening with the subtit
   assert.equal(calls.downloads.length, downloaded)
   assert.equal(calls.translations.length, 0)
 
-  opts.claudeReady = true
+  opts.translatorReady = true
   await page.reload(); await pick(); await mode('影片字幕')
   assert.equal(await page.locator('#subtitle').innerText(), '整轨译文1')
   assert.equal(calls.downloads.length, downloaded)
@@ -1892,7 +2183,7 @@ test('REST fallback uses the exact numeric IMDb ID and language; the browser sen
   })
   await pick(); await mode('影片字幕')
   assert.equal(calls.rest[0].params.imdb_id, '101')
-  assert.equal(calls.rest[0].params.languages, 'zh-cn,zh-tw')
+  assert.equal(calls.rest[0].params.languages, 'ze,zh-ca,zh-cn,zh-tw')
   assert.equal(calls.rest[1].body.file_id, 111)
   assert.ok(calls.rest.every(call => call.credentials === undefined))
 })

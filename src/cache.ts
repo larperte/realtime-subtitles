@@ -7,6 +7,7 @@ import type { EvenAppBridge } from '@evenrealities/even_hub_sdk'
 import type { SubLine } from './srt/parse'
 import { isValidSubtitleLanguage, type ResolvedMovie } from './movie/subtitles'
 import { editionLabels } from './movie/editions'
+import { originLabels } from './movie/origin'
 
 const PREFIX = 'subtitles/'
 
@@ -65,7 +66,9 @@ export async function loadSubtitles(bridge: EvenAppBridge, key: string, targetLa
       paired: validSource && movie.paired === true, displayKind: sourceOnly ? 'source' : movie.displayKind === 'translated' ? 'translated' : 'downloaded',
       cutChecked: movie.cutChecked === true, displayLanguage,
       edition: movie.edition && Object.hasOwn(editionLabels, movie.edition) ? movie.edition : undefined,
-      releaseName: typeof movie.releaseName === 'string' ? movie.releaseName : undefined }
+      releaseName: typeof movie.releaseName === 'string' ? movie.releaseName : undefined,
+      ...(Object.hasOwn(originLabels, movie.origin ?? '') && { origin: movie.origin }),
+      ...(movie.partial === true && { partial: true }) }
   } catch {
     return null
   }

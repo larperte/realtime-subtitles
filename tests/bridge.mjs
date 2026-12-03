@@ -84,6 +84,7 @@ const bridge = {
   async setLocalStorage(key, value) {
     if (window.deviceStorageFailure === 'throw') throw new Error('Storage unavailable')
     if (window.deviceStorageFailure === 'deny') return false
+    await window.deviceStorageWait
     localStorage.setItem(key, value)
     return true
   },

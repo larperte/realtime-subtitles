@@ -13,6 +13,24 @@ export function movieLabel(movie: MovieChoice): string {
   return movie.year ? `${movie.title} (${movie.year})` : movie.title
 }
 
+/** Running time in ms, or 0 when the catalogue cannot tell. Never delays playback for long. */
+export async function filmLength(movie: MovieChoice, signal?: AbortSignal): Promise<number> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const giveUp = new Promise<number>(resolve => { timer = setTimeout(() => resolve(0), 4000) })
+  async function lookUp() {
+    const res = await fetch(`https://v3-cinemeta.strem.io/meta/movie/${movie.imdbId}.json`, { signal })
+    const runtime = res.ok ? String((await res.json() as { meta?: { runtime?: string } }).meta?.runtime ?? '') : ''
+    const hours = Number(/(\d+)\s*h/i.exec(runtime)?.[1] ?? 0)
+    const minutes = Number(/(\d+)\s*(?:m|$)/i.exec(runtime)?.[1] ?? 0)
+    return (hours * 60 + minutes) * 60_000
+  }
+  try {
+    return await Promise.race([lookUp().catch(() => 0), giveUp])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export async function searchMovies(query: string, signal?: AbortSignal): Promise<MovieChoice[]> {
   const title = query.trim()
   if (!title) return []

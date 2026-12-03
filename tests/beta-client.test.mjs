@@ -106,7 +106,10 @@ async function checkPrivateBeta(t, prefix) {
     const { transcribePcm } = await import('/src/asr/stt.ts')
     const { translateTrack, translationConfigured } = await import('/src/translate/llm.ts')
     const transcript = await transcribePcm(new Uint8Array(32))
-    const lines = await translateTrack('Beta Film', [{ start: 0, end: 1000, text: 'A line' }])
+    const pieces = []
+    const lines = await translateTrack('Beta Film', [{ start: 0, end: 1000, text: 'A line' }], 0,
+      (first, texts) => pieces.push(first, ...texts), new AbortController().signal).done
+    if (pieces.join() !== '0,译文') throw new Error('The whole-film reply of an older service was not shown')
     return { configured: await translationConfigured(), transcript: transcript.text, translation: lines[0].text }
   })
   assert.deepEqual(calls, { configured: false, transcript: 'a line', translation: '译文' })

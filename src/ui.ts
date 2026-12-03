@@ -6,7 +6,7 @@ import { editionLabels, type FilmEdition, type SubtitleFileOption } from './movi
 // subtitle, and a rolling history so you can verify the pipeline end to end.
 
 export type Status = 'connecting' | 'listening' | 'paused' | 'error'
-export type UiMode = 'idle' | 'loading' | 'timeline' | 'sourcefile' | 'unavailable' | 'pickfile'
+export type UiMode = 'idle' | 'loading' | 'timeline' | 'sourcefile' | 'translating' | 'partial' | 'unavailable' | 'pickfile'
 
 let statusEl: HTMLDivElement
 let statusLabel: HTMLSpanElement
@@ -38,6 +38,8 @@ const MODE_LABEL: Record<UiMode, string> = {
   loading: '加载字幕中',
   timeline: '影片字幕',
   sourcefile: '原文字幕',
+  translating: '翻译中',
+  partial: '部分翻译',
   unavailable: '暂无字幕',
   pickfile: '待选字幕文件',
 }
@@ -87,12 +89,12 @@ export function mountUi(initialLanguage: string) {
           <select id="subtitleFile" class="movie-input" disabled></select>
         </div>
         <div id="editionDetail" role="status" hidden></div>
-        <details class="playback-english">
-          <summary>使用片源英文字幕</summary>
-          <label for="playbackEnglishFile">选择本片当前版本的英文字幕文件（SRT 或 VTT）</label>
-          <input id="playbackEnglishFile" type="file" accept=".srt,.vtt,text/vtt,application/x-subrip" />
-          <div id="playbackEnglishDetail" role="status" hidden></div>
-          <button id="clearPlaybackEnglish" class="transport-button" type="button" hidden>清除片源英文字幕</button>
+        <details class="playback-file">
+          <summary>使用片源字幕</summary>
+          <label for="playbackFile">选择本片当前版本的原声字幕文件（英语、日语或韩语，SRT 或 VTT）</label>
+          <input id="playbackFile" type="file" accept=".srt,.vtt,text/vtt,application/x-subrip" />
+          <div id="playbackFileDetail" role="status" hidden></div>
+          <button id="clearPlaybackFile" class="transport-button" type="button" hidden>清除片源字幕</button>
         </details>
       </section>
       <section class="card">
@@ -280,21 +282,21 @@ export function setEditionDetail(text: string) {
   detail.hidden = !text
 }
 
-export function registerPlaybackEnglishActions(onFile: (file: File | null) => void) {
-  const input = document.querySelector<HTMLInputElement>('#playbackEnglishFile')!
+export function registerPlaybackFileActions(onFile: (file: File | null) => void) {
+  const input = document.querySelector<HTMLInputElement>('#playbackFile')!
   input.addEventListener('change', () => {
     const file = input.files?.[0]
     input.value = ''
     if (file) onFile(file)
   })
-  document.getElementById('clearPlaybackEnglish')!.addEventListener('click', () => onFile(null))
+  document.getElementById('clearPlaybackFile')!.addEventListener('click', () => onFile(null))
 }
 
-export function setPlaybackEnglishDetail(text: string, canClear: boolean) {
-  const detail = document.getElementById('playbackEnglishDetail')!
+export function setPlaybackFileDetail(text: string, canClear: boolean) {
+  const detail = document.getElementById('playbackFileDetail')!
   detail.textContent = text
   detail.hidden = !text
-  document.getElementById('clearPlaybackEnglish')!.hidden = !canClear
+  document.getElementById('clearPlaybackFile')!.hidden = !canClear
 }
 
 export function clearSubtitleHistory() {
@@ -441,11 +443,11 @@ function injectStyles() {
     #filePicker, #editionDetail { margin-top: 10px; }
     #subtitleFile { min-height: 44px; }
     #editionDetail { font-size: 14px; color: #c8c8c8; overflow-wrap: anywhere; }
-    .playback-english { margin-top: 12px; font-size: 14px; }
-    .playback-english summary { cursor: pointer; padding: 6px 0; }
-    .playback-english label { display: block; margin: 6px 0; }
-    .playback-english input { width: 100%; }
-    #playbackEnglishDetail { margin: 6px 0; color: #c8c8c8; overflow-wrap: anywhere; }
+    .playback-file { margin-top: 12px; font-size: 14px; }
+    .playback-file summary { cursor: pointer; padding: 6px 0; }
+    .playback-file label { display: block; margin: 6px 0; }
+    .playback-file input { width: 100%; }
+    #playbackFileDetail { margin: 6px 0; color: #c8c8c8; overflow-wrap: anywhere; }
     .movie-result:hover { background: #3E3E3E; color: #fff; }
     .card { background: #2E2E2E; border: 1px solid #3E3E3E; border-radius: 12px; padding: 14px 16px; }
     .beta-access { font-size: 14px; }

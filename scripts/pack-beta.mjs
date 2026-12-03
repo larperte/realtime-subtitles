@@ -9,7 +9,7 @@ import { loadEnv } from 'vite'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const sdkVersion = '0.0.10'
 const secretNames = [
-  'EVEN_BETA_TOKEN', 'DEEPGRAM_API_KEY', 'OPENSUBTITLES_API_KEY', 'ANTHROPIC_API_KEY',
+  'EVEN_BETA_TOKEN', 'DEEPGRAM_API_KEY', 'OPENSUBTITLES_API_KEY', 'GEMINI_API_KEY', 'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN', 'VITE_STT_API_KEY', 'VITE_SUB_API_KEY', 'VITE_LLM_API_KEY',
 ]
 const flags = { VITE_BETA_ACCESS: '1', VITE_HAS_STT: '1', VITE_HAS_SUB_REST: '1' }

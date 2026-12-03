@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { claudeSubtitles } from './claude.mjs'
+import { geminiSubtitles } from './gemini.mjs'
 
 const speechPath = '/api/speech'
 const translatePath = '/api/translate-track'
@@ -118,10 +118,10 @@ export function createBetaServer(env = process.env, fetchUpstream = fetch) {
   const speechRules = Object.fromEntries(Object.entries(speechOptions).map(([key, value]) => [key, s => s === value]))
   const speechLanguages = new Set(['en', 'ja', 'ko', speechOptions.language])
   speechRules.language = value => speechLanguages.has(value)
-  const translate = claudeSubtitles({
+  const translate = geminiSubtitles({
     fetchUpstream,
-    apiKey: env.ANTHROPIC_API_KEY?.trim(), workspaceId: env.ANTHROPIC_WORKSPACE_ID?.trim(),
-    cacheDir: env.EVEN_SUBTITLE_CACHE_DIR || undefined, model: env.ANTHROPIC_MODEL || undefined,
+    apiKey: env.GEMINI_API_KEY?.trim(), model: env.GEMINI_MODEL?.trim() || undefined,
+    cacheDir: env.EVEN_SUBTITLE_CACHE_DIR || undefined,
     language: env.VITE_TARGET_LANGUAGE || undefined,
   })
   let active = 0

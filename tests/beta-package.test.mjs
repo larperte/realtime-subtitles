@@ -47,7 +47,7 @@ async function checkBetaArchive(t, path) {
   const output = join(dir, 'private-test.ehpk')
   const before = await readFile(join(root, 'app.json'), 'utf8')
   const env = { ...process.env }
-  const keys = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'DEEPGRAM_API_KEY', 'OPENSUBTITLES_API_KEY',
+  const keys = ['GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'DEEPGRAM_API_KEY', 'OPENSUBTITLES_API_KEY',
     'VITE_LLM_API_KEY', 'VITE_STT_API_KEY', 'VITE_SUB_API_KEY', 'EVEN_BETA_TOKEN']
   for (const key of keys) env[key] = 'private-beta-sentinel-' + key
   env.VITE_BETA_ACCESS = 'accidental-client-secret'
