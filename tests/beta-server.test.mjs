@@ -170,7 +170,7 @@ test('subtitle requests limit the provider, title / release lookup and download 
     assert.equal(init.redirect, 'error')
   }
   for (const q of ['', 'query=a', 'query=title&imdb_id=12', 'imdb_id=wrong&languages=en', 'imdb_id=1&languages=en&user_id=12',
-    'query=Film&page=2', 'imdb_id=1&languages=en&page=0', 'imdb_id=1&languages=en&page=2&page=3']) {
+    'query=Film&page=2', 'imdb_id=1&languages=en&page=0', 'imdb_id=1&languages=en&page=1', 'imdb_id=1&languages=en&page=2&page=3']) {
     assert.equal((await fetch(root + '/subtitles?' + q, { headers })).status, 400)
   }
   for (const body of [{ file_id: 0 }, { file_id: 10, format: 'unknown' }, null]) {
