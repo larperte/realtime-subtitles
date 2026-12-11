@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { createServer } from 'vite'
+import { getAdvW } from '@evenrealities/pretext'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const env = await mkdtemp(join(tmpdir(), 'even-subtitle-test-'))
@@ -54,7 +55,13 @@ async function launch(t, config = {}) {
   const context = await browser.newContext(config.touchPhone
     ? { viewport: { width: 375, height: 620 }, isMobile: true, hasTouch: true }
     : { viewport: { width: 390, height: 844 } })
-  t.after(() => context.close())
+  t.after(async () => {
+    // Every character written to the glasses must exist in the G2 font (U+23F8 ⏸ does not).
+    const frames = (await Promise.all(context.pages().map(p => p.evaluate(() => window.testGlasses?.frames ?? []).catch(() => [])))).flat()
+    await context.close()
+    const missing = new Set(frames.flatMap(f => [...String(f.content ?? '')]).filter(c => c >= ' ' && !getAdvW(c.codePointAt(0))))
+    assert.deepEqual([...missing], [], 'Characters the G2 font cannot draw were sent to the glasses')
+  })
   const page = await context.newPage()
   if (config.startupResult !== undefined) {
     await page.addInitScript(({ startupResult, rebuildFailure }) => {

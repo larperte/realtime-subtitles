@@ -12,6 +12,10 @@
     "pack": "npm run build && evenhub pack app.json dist --sdk-ver 0.0.10",
     "pack:beta": "node scripts/pack-beta.mjs",
     "start:beta": "node server/beta.mjs",
+    "version:set": "node scripts/set-version.mjs",
+    "release:beta": "node scripts/release-beta.mjs",
+    "backend:check": "node scripts/backend.mjs check",
+    "backend:deploy": "node scripts/backend.mjs deploy",
     "simulate": "evenhub-simulator http://localhost:5173"
   },
   "dependencies": {

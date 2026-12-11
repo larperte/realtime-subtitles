@@ -50,7 +50,8 @@ function subtitleSearch(query) {
     validateQuery(query, {
       imdb_id: s => /^[1-9]\d{0,11}$/.test(s),
       languages: s => s.length <= 80 && s.split(',').every(l => /^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}$/i.test(l)),
-      page: s => /^[1-9]\d{0,3}$/.test(s),
+      // OpenSubtitles redirects page=1 to the address without it, and redirects are refused.
+      page: s => /^(?:[2-9]|[1-9]\d{1,3})$/.test(s),
       order_by: s => s === 'download_count', order_direction: s => s === 'desc',
     })
     if (!query.has('imdb_id') || !query.has('languages')) throw failure(400, 'invalid_query')

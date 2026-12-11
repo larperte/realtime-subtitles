@@ -71,23 +71,9 @@ The CLI commands for beta uploads and the phone installation path are covered in
 
 The matching Compose configuration is in `deploy/bluehost/compose.yaml`. On the VPS, `/opt/evenapp-beta` contains `compose.yaml`, the `backend/` Docker build context, `provider.env` (root-only) and `cache/` (persistent translations). Run `docker compose ps` there to check service health. The public probe is [the Beta health endpoint](https://xensgames.com/evenapp-beta/healthz).
 
-## Configuration (`.env.local`)
+## Configuration
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `VITE_STT_API_KEY` | — | Deepgram key for short manual calibration captures. |
-| `VITE_STT_ENDPOINT` | `https://api.deepgram.com/v1/listen` | STT base URL. |
-| `VITE_STT_MODEL` / `VITE_STT_LANGUAGE` | `nova-3` / `en` | STT model / service default when a request omits the language. |
-| `VITE_STT_SILENCE_RMS` | `8` | Minimum input RMS for a 20 ms speech block before amplification. The threshold adapts to the recent background level. |
-| `GEMINI_API_KEY` | — | Server-only API key from Google AI Studio. |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini text model for whole-file translation. |
-| `VITE_TARGET_LANGUAGE` | `Chinese (Simplified)` | Human-readable target for the translator. |
-| `VITE_SUB_API_KEY` | — | Server credential for the OpenSubtitles REST fallback. Public add-on tracks use their own download URLs. |
-| `VITE_SUB_TARGET` | `zh` | ISO 639-1 code of the subtitle track to **display**. |
-| `VITE_SUB_SOURCE` | `en` | Initial dialogue language in the phone selector. The selected language determines the matching track and transcription language. |
-| `VITE_SERVICE_BASE` | same origin | Service origin for a separately hosted client or package. |
-| `VITE_TIMELINE_POLL_MS` | `200` | Subtitle-timeline poll interval. |
-| `VITE_DRIFT_WINDOW_MS` | `90000` | How wide (ms) the drift-correction search looks around now. |
+Every setting, with its default, is listed in `.env.example`. `npm test` fails if the code reads a variable that file does not document.
 
 ## What's in here
 
