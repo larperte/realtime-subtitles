@@ -1,6 +1,6 @@
 // Project rules that used to live as prose in CLAUDE.md.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
@@ -66,11 +66,20 @@ test('Beta releases use the pinned Even Hub CLI and upload the version in app.js
   assert.ok(steps.every(s => s.includes('--package=@evenrealities/evenhub-cli@0.2.0')))
 })
 
+test('a Beta dry run prints every release step and runs none of them', () => {
+  const r = spawnSync(process.execPath, ['scripts/release-beta.mjs', '--dry-run', '-m', '测试'], { cwd: root, encoding: 'utf8', env: { ...process.env, PATH: '' } })
+  for (const step of ['upload', 'promote', 'ls', 'download']) assert.match(r.stdout, new RegExp('evenhub ' + step + ' '), step)
+  assert.match(r.stdout, /Nothing is uploaded/)
+  // PATH is empty, so any attempt to run npm would have thrown; a missing package only fails the check.
+  assert.equal(r.status, r.stderr.includes('is missing') ? 1 : 0, r.stderr)
+})
+
 test('the agent hook refuses DSH and asks before publishing or touching the VPS', () => {
   for (const c of ['dsh run', 'npx dsh', 'cd x && dsh', 'node .dsh/bin.js']) assert.equal(decide(c)?.decision, 'deny', c)
   for (const c of ['npm run release:beta -- -m x', 'npx evenhub upload a.ehpk', 'npm exec --yes --package=@evenrealities/evenhub-cli@0.2.0 -- evenhub promote 0.1.8 --to beta',
+    'npm run release:beta -- --dry-run -m x && npm run release:beta -- -m x', 'node scripts/release-beta.mjs -m "$(echo --dry-run)"',
     'ssh root@50.6.251.130', 'scp a root@50.6.251.130:/opt', 'npm run backend:deploy']) assert.equal(decide(c)?.decision, 'ask', c)
-  for (const c of ['npm test', 'npm run pack:beta -- --service-url https://x', 'npm run backend:check', 'git diff', 'evenhub ls --json', 'grep -r dshow src']) {
+  for (const c of ['npm test', 'npm run pack:beta -- --service-url https://x', 'npm run backend:check', 'git diff', 'npm run release:beta -- --dry-run -m 说明', 'evenhub ls --json', 'grep -r dshow src']) {
     assert.equal(decide(c), null, c)
   }
 })
